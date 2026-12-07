@@ -27,8 +27,10 @@ entry on the title (see [Parent access](#parent-access)) to reset the cycle, to
 start a pause, or to switch the guard off.
 
 Usage time only counts while the screen is on, the device is unlocked, the tweak
-is enabled and there is no parent pause. Break time counts in real time, even
-with the screen off, and is applied from the wall clock when the device wakes or
+is enabled and there is no parent pause; idle time in the usage phase refills
+the allowance at the configured recovery factor (see
+[Persistence](#persistence)). Break time counts in real time, even with the
+screen off, and is applied from the wall clock when the device wakes or
 SpringBoard restarts.
 
 ## Parent access
@@ -38,6 +40,7 @@ SpringBoard restarts.
 * The panel lets the parent:
   * change the usage duration (1–240 minutes),
   * change the break duration (1–240 minutes),
+  * set the idle recovery factor (`×1,0`–`×5,0` in `0,5` steps),
   * enable/disable the tweak,
   * see the current phase and remaining time,
   * pause the cycle for 15/30/60 minutes (overlay hidden, timeline frozen and
@@ -68,7 +71,8 @@ overlay never appears — and the wizard reopens the next time the pane is shown
 `/var/mobile/Library/Preferences/org.usageguard.timelock.plist`, written
 atomically. It contains the cycle state as a versioned `key=value` string
 (enabled flag, phase, remaining seconds, last-tick wall clock, override
-deadline, configured durations) plus the PIN fields. The file is written on real
+deadline, configured durations, the idle recovery factor and its carried
+idle-time remainder) plus the PIN fields. The file is written on real
 transitions (phase change, lock/screen change, parent action) and otherwise at
 most once a minute, so it is not rewritten on every tick.
 
@@ -90,10 +94,16 @@ Clock rules on every tick:
   or rebooting cannot extend it;
 * forward jumps credit at most 2 seconds of usage per tick, which bounds what
   a single awake gap can spend;
-* the first tick after the device becomes usable again (screen on and unlocked)
-  credits nothing: the usage clock is re-anchored on that transition, so
-  unlocking the phone never hands out the 2-second cap for time the phone was
-  not in use. Usage therefore only counts while the screen is on and unlocked.
+* idle time during the usage phase is credited back at the configured recovery
+  factor: with the screen off or the device locked, each tick adds
+  `idle / factor` to the allowance (at the default `×2,0`, two idle minutes
+  return one usage minute). The credit is capped at the configured usage
+  duration and the leftover fraction is carried to the next tick, so a
+  fractional credit is not lost. The gap since the last tick is credited once
+  when the device becomes usable again (screen on and unlocked), because the
+  1 Hz timer stops while the device sleeps. Nothing is credited in the break
+  phase, while the tweak is disabled, or during a parent pause. Usage still
+  only accrues while the screen is on and unlocked.
 
 ## Settings pane
 
@@ -117,10 +127,15 @@ The pane has five sections, top to bottom:
 | section | rows |
 | --- | --- |
 | **Status** | `Usage Guard activ` switch; `Stare` (current phase); `Utilizare rămasă`; `Pauză rămasă`; `Runtime: activ (pid N)`, `Runtime: inactiv (pornit)` or `Runtime: nu este detectat` |
-| **Time Limits** | `Utilizare (minute)` and `Pauză (minute)`, 1–240 each, edited through a prompt |
+| **Time Limits** | `Utilizare (minute)` and `Pauză (minute)`, 1–240 each, edited through a prompt; `Recuperare` (`×2,0` at the default), `×1,0`–`×5,0` in `0,5` steps, edited through a prompt |
 | **Actions** | `Începe pauza acum`, `Resetează ciclul`, `Pauză 15 min`, `Pauză 30 min`, `Pauză 60 min`, `Reia restricțiile`, `Testează ecranul de blocare` |
 | **Security** | `Schimbă codul PIN` (`Setează un cod PIN` when none is stored) and the `Cere PIN pentru modificări` switch |
 | **Information** | tweak version, runtime, `Verdict runtime`, `Diagnostic` (dylib/filter presence), bundle version, preferences path, status-file age, `Jurnal` (trace path and size), `Șterge jurnalul`, `Rulează diagnostic`, `Repornește SpringBoard` |
+
+`Recuperare` sets how much idle time returns one minute of usage: `×1,0` gives
+one minute per idle minute, `×2,0` (the default) gives one minute per two idle
+minutes, and `×5,0` one per five. The editor accepts only that grid, from `1,0`
+to `5,0` in `0,5` steps, and rejects anything else with a notice saying so.
 
 The pane does not carry separate kill-switch or `DebugLogging` rows: `Stare`
 reads `Disponibil` while the runtime reports inert or the kill-switch marker
@@ -179,7 +194,9 @@ hand-built grouped table view over the same rows, with the same
 class, which only exists inside Preferences.app and is never linked here. It is
 wrapped in a navigation controller. The two hosts do not share Preferences'
 controller machinery at all: they share `UGSettingsIPC` (the preferences file
-and the Darwin announcements) and each builds its own rows over it.
+and the Darwin announcements) and each builds its own rows over it. The rows
+are the same on both hosts, including `Recuperare` with its `×1,0`–`×5,0`
+range in `0,5` steps, so the factor can be changed from either UI.
 SpringBoard's tweak still does all the accounting, the overlay and the PIN
 work.
 
@@ -300,7 +317,7 @@ respring is expected until the new runtime writes its first snapshot.
 ### Local trace (Settings pane)
 
 The pane cannot be observed without SSH: Preferences.app is a separate process
-and its crash reports are not reachable from a desktop sync tool. The 1.0.10
+and its crash reports are not reachable from a desktop sync tool. The 1.0.11
 bundle therefore keeps its own trace at
 
 ```
@@ -540,7 +557,7 @@ uploads:
 
 | artifact | contents |
 | --- | --- |
-| `usage-guard-deb` | `org.usageguard.timer_1.0.10_iphoneos-arm.deb` — install this |
+| `usage-guard-deb` | `org.usageguard.timer_1.0.11_iphoneos-arm.deb` — install this |
 | `usage-guard-probe-deb` | minimal SpringBoard smoke-test package |
 | `build-logs` | full `make` output for both builds (also uploaded when a build fails) |
 
@@ -555,7 +572,7 @@ Validation is enforced, not advisory: before building, the pipeline fails unless
 `control`, the preference bundle's `Info.plist` (`prefs/Resources/Info.plist`,
 the file Theos stages into the bundle), the app's `Info.plist`
 (`app/Resources/Info.plist`) and `src/UGVersion.h` all carry the same version,
-and unless the pane takes that version from the header — a hard-coded `1.0.10`
+and unless the pane takes that version from the header — a hard-coded `1.0.11`
 literal in `prefs/UGPreferencesListController.m`,
 `prefs/UGPreferencesController.m` or `prefs/UGSettingsIPC.m` fails the build.
 The same step also fails if
@@ -607,7 +624,7 @@ make package FINALPACKAGE=1
 ```
 
 The package is written to `packages/` as
-`org.usageguard.timer_1.0.10_iphoneos-arm.deb`. The tweak targets
+`org.usageguard.timer_1.0.11_iphoneos-arm.deb`. The tweak targets
 `iphone:clang:6.1:6.0`, `ARCHS = armv7` (iPhone 4S / iPad 2 class hardware).
 
 ### Host tests (no Theos, no device)
@@ -622,8 +639,11 @@ or simply `tests/run.sh`. The tests cover full cycle wrap-around, usage gating
 (screen off, locked, disabled), break elapse across a wall-clock gap, break
 expiry resetting the allowance, parent pauses without drift, pause expiry that
 still ends an expired break on time, backward clock jumps that cannot extend a
-pause, the capped credit on a long awake gap, no free credit on the first tick
-after reactivation, reset and start-break,
+pause, the capped credit on a long awake gap, idle recovery at the configured
+factor (fractional carry, the allowance cap, and no credit in the break phase,
+while disabled or during a pause), the one-time credit of a sleep gap on
+reactivation, recovery-factor parsing and formatting, serialization of the
+recovery keys, reset and start-break,
 serialization round-trip (including override clamping), duration validation and
 `MM:SS` formatting.
 
@@ -633,9 +653,9 @@ Copy the built `.deb` to the device and install it with dpkg, then respring or
 restart SpringBoard:
 
 ```sh
-scp packages/org.usageguard.timer_1.0.10_iphoneos-arm.deb root@DEVICE_IP:/var/root/
+scp packages/org.usageguard.timer_1.0.11_iphoneos-arm.deb root@DEVICE_IP:/var/root/
 ssh root@DEVICE_IP \
-  'dpkg -i /var/root/org.usageguard.timer_1.0.10_iphoneos-arm.deb && killall -9 SpringBoard'
+  'dpkg -i /var/root/org.usageguard.timer_1.0.11_iphoneos-arm.deb && killall -9 SpringBoard'
 ```
 
 A `.deb` import feature in desktop jailbreak utilities (for example 3uTools'
@@ -768,6 +788,13 @@ respring, or boot into Safe Mode (MobileSubstrate disables tweaks there).
   at once. Backward jumps are ignored, forward usage credit is capped at 2
   seconds per tick, and a parent pause keeps only the time it had left,
   including across a respring or reboot.
+* **Idle recovery is bounded and runtime-local.** Idle means the screen is off
+  or the device is locked during the usage phase; a screen-off call therefore
+  counts as idle for as long as it lasts. The credit exists only while the
+  runtime is alive: downtime across a respring or reboot is not credited, and
+  neither is the gap before the runtime's first tick after it starts. A forward
+  clock jump during idle can refill at most the configured allowance, the same
+  ceiling as genuine idle time.
 * **Break while disabled.** Disabling the tweak freezes the cycle, including a
   running break; re-enabling resumes it.
 * **Settings writes are last-write-wins.** The pane and SpringBoard both

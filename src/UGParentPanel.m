@@ -46,6 +46,7 @@ static const NSUInteger kUGPINMaxLength = 8;
     UILabel *_panelStatus;
     UILabel *_usageValue;
     UILabel *_breakValue;
+    UILabel *_recoverValue;
     UISwitch *_enabledSwitch;
 }
 
@@ -251,60 +252,80 @@ static const NSUInteger kUGPINMaxLength = 8;
     _panelStatus.numberOfLines = 2;
     [_panelView addSubview:_panelStatus];
 
-    UILabel *usageLabel = [self labelWithFrame:CGRectMake(16.0f, 112.0f, 148.0f, 36.0f)
+    UILabel *usageLabel = [self labelWithFrame:CGRectMake(16.0f, 110.0f, 148.0f, 36.0f)
                                           font:[UIFont systemFontOfSize:15.0f]
                                          color:muted
                                      alignment:NSTextAlignmentLeft];
     usageLabel.text = @"Utilizare (min)";
     [_panelView addSubview:usageLabel];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(176.0f, 112.0f, 36.0f, 36.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(176.0f, 110.0f, 36.0f, 36.0f)
                                            title:@"-"
                                              tag:0
                                           action:@selector(usageMinus:)]];
-    _usageValue = [self labelWithFrame:CGRectMake(216.0f, 112.0f, 44.0f, 36.0f)
+    _usageValue = [self labelWithFrame:CGRectMake(216.0f, 110.0f, 44.0f, 36.0f)
                                   font:[UIFont boldSystemFontOfSize:17.0f]
                                  color:light
                              alignment:NSTextAlignmentCenter];
     [_panelView addSubview:_usageValue];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(264.0f, 112.0f, 36.0f, 36.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(264.0f, 110.0f, 36.0f, 36.0f)
                                            title:@"+"
                                              tag:0
                                           action:@selector(usagePlus:)]];
 
-    UILabel *breakLabel = [self labelWithFrame:CGRectMake(16.0f, 156.0f, 148.0f, 36.0f)
+    UILabel *breakLabel = [self labelWithFrame:CGRectMake(16.0f, 153.0f, 148.0f, 36.0f)
                                           font:[UIFont systemFontOfSize:15.0f]
                                          color:muted
                                      alignment:NSTextAlignmentLeft];
     breakLabel.text = @"Pauză (min)";
     [_panelView addSubview:breakLabel];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(176.0f, 156.0f, 36.0f, 36.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(176.0f, 153.0f, 36.0f, 36.0f)
                                            title:@"-"
                                              tag:0
                                           action:@selector(breakMinus:)]];
-    _breakValue = [self labelWithFrame:CGRectMake(216.0f, 156.0f, 44.0f, 36.0f)
+    _breakValue = [self labelWithFrame:CGRectMake(216.0f, 153.0f, 44.0f, 36.0f)
                                   font:[UIFont boldSystemFontOfSize:17.0f]
                                  color:light
                              alignment:NSTextAlignmentCenter];
     [_panelView addSubview:_breakValue];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(264.0f, 156.0f, 36.0f, 36.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(264.0f, 153.0f, 36.0f, 36.0f)
                                            title:@"+"
                                              tag:0
                                           action:@selector(breakPlus:)]];
 
-    UILabel *enabledLabel = [self labelWithFrame:CGRectMake(16.0f, 202.0f, 190.0f, 31.0f)
+    UILabel *recoverLabel = [self labelWithFrame:CGRectMake(16.0f, 196.0f, 148.0f, 36.0f)
+                                            font:[UIFont systemFontOfSize:15.0f]
+                                           color:muted
+                                       alignment:NSTextAlignmentLeft];
+    recoverLabel.text = @"Recuperare";
+    [_panelView addSubview:recoverLabel];
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(176.0f, 196.0f, 36.0f, 36.0f)
+                                           title:@"-"
+                                             tag:0
+                                          action:@selector(recoverMinus:)]];
+    _recoverValue = [self labelWithFrame:CGRectMake(216.0f, 196.0f, 44.0f, 36.0f)
+                                    font:[UIFont boldSystemFontOfSize:17.0f]
+                                   color:light
+                               alignment:NSTextAlignmentCenter];
+    [_panelView addSubview:_recoverValue];
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(264.0f, 196.0f, 36.0f, 36.0f)
+                                           title:@"+"
+                                             tag:0
+                                          action:@selector(recoverPlus:)]];
+
+    UILabel *enabledLabel = [self labelWithFrame:CGRectMake(16.0f, 239.0f, 190.0f, 31.0f)
                                             font:[UIFont systemFontOfSize:15.0f]
                                            color:light
                                        alignment:NSTextAlignmentLeft];
     enabledLabel.text = @"Usage Guard activ";
     [_panelView addSubview:enabledLabel];
-    _enabledSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(0.0f, 202.0f, 51.0f, 31.0f)];
+    _enabledSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(0.0f, 239.0f, 51.0f, 31.0f)];
     {
         /* On iOS 6 a UISwitch is always 79x27 and ignores the frame it was given,
          * so the real size decides the origin: it must stay inside the 320 pt
          * panel instead of running off the right edge. */
         CGSize switchSize = _enabledSwitch.frame.size;
         _enabledSwitch.frame = CGRectMake(kUGPanelWidth - 16.0f - switchSize.width,
-                                          202.0f,
+                                          239.0f,
                                           switchSize.width,
                                           switchSize.height);
     }
@@ -313,7 +334,7 @@ static const NSUInteger kUGPINMaxLength = 8;
              forControlEvents:UIControlEventValueChanged];
     [_panelView addSubview:_enabledSwitch];
 
-    UILabel *overrideCaption = [self labelWithFrame:CGRectMake(16.0f, 244.0f, 288.0f, 20.0f)
+    UILabel *overrideCaption = [self labelWithFrame:CGRectMake(16.0f, 270.0f, 288.0f, 20.0f)
                                                font:[UIFont systemFontOfSize:13.0f]
                                               color:muted
                                           alignment:NSTextAlignmentLeft];
@@ -324,7 +345,7 @@ static const NSUInteger kUGPINMaxLength = 8;
     NSArray *overrideValues = @[@15, @30, @60];
     for (NSUInteger index = 0; index < overrideTitles.count; index++) {
         UIButton *button = [self buttonWithFrame:CGRectMake(16.0f + (CGFloat)index * 100.0f,
-                                                            268.0f, 88.0f, 40.0f)
+                                                            294.0f, 88.0f, 40.0f)
                                            title:overrideTitles[index]
                                              tag:[overrideValues[index] integerValue]
                                           action:@selector(overrideTapped:)];
@@ -332,15 +353,15 @@ static const NSUInteger kUGPINMaxLength = 8;
         [_panelView addSubview:button];
     }
 
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 320.0f, 288.0f, 42.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 337.0f, 288.0f, 40.0f)
                                            title:@"Începe pauza acum"
                                              tag:0
                                           action:@selector(startBreakTapped:)]];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 368.0f, 288.0f, 42.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 381.0f, 288.0f, 40.0f)
                                            title:@"Resetează ciclul"
                                              tag:0
                                           action:@selector(resetTapped:)]];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 416.0f, 288.0f, 42.0f)
+    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 425.0f, 288.0f, 40.0f)
                                            title:@"Schimbă codul PIN"
                                              tag:0
                                           action:@selector(changePINTapped:)]];
@@ -426,6 +447,11 @@ static const NSUInteger kUGPINMaxLength = 8;
 
     _usageValue.text = [NSString stringWithFormat:@"%d", _state.usageMinutes];
     _breakValue.text = [NSString stringWithFormat:@"%d", _state.breakMinutes];
+    {
+        char factor[8];
+        ug_format_recover_factor(_state.recoverTenths, factor, sizeof factor);
+        _recoverValue.text = [NSString stringWithFormat:@"×%s", factor];
+    }
     [_enabledSwitch setOn:_state.enabled != 0 animated:NO];
 }
 
@@ -594,6 +620,20 @@ static const NSUInteger kUGPINMaxLength = 8;
 {
     (void)sender;
     ug_set_break_minutes(&_state, _state.breakMinutes + 1);
+    [self commitState];
+}
+
+- (void)recoverMinus:(id)sender
+{
+    (void)sender;
+    ug_set_recover_tenths(&_state, _state.recoverTenths - UG_RECOVER_STEP_TENTHS);
+    [self commitState];
+}
+
+- (void)recoverPlus:(id)sender
+{
+    (void)sender;
+    ug_set_recover_tenths(&_state, _state.recoverTenths + UG_RECOVER_STEP_TENTHS);
     [self commitState];
 }
 

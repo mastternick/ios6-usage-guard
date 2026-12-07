@@ -22,6 +22,43 @@ static long long ug_phase_seconds(const UGState *state)
     return minutes * 60LL;
 }
 
+static int ug_snap_recover_tenths(int tenths)
+{
+    tenths = ug_clamp_int(tenths, UG_RECOVER_MIN_TENTHS, UG_RECOVER_MAX_TENTHS);
+    return ((tenths + UG_RECOVER_STEP_TENTHS / 2) / UG_RECOVER_STEP_TENTHS)
+        * UG_RECOVER_STEP_TENTHS;
+}
+
+/* Credits idle wall time to the usage allowance at the recovery factor.
+ * Fractions are banked in tenths of a second so a 1 Hz tick never discards
+ * them, and the credit can never push the allowance above its full value. */
+static void ug_credit_idle(UGState *state, long long idleSeconds)
+{
+    long long full, deficit, credit;
+
+    if (!state || idleSeconds <= 0) return;
+    if (state->recoverTenths < UG_RECOVER_MIN_TENTHS) return;
+
+    full = (long long)state->usageMinutes * 60LL;
+    if (state->remaining >= full) {
+        state->idleTenths = 0;
+        return;
+    }
+
+    deficit = full - state->remaining;
+    if (idleSeconds > (1LL << 40)) idleSeconds = 1LL << 40; /* overflow guard */
+
+    state->idleTenths += idleSeconds * 10LL;
+    credit = state->idleTenths / (long long)state->recoverTenths;
+    if (credit >= deficit) {
+        state->remaining = full;
+        state->idleTenths = 0;
+        return;
+    }
+    state->remaining += credit;
+    state->idleTenths -= credit * (long long)state->recoverTenths;
+}
+
 void ug_state_defaults(UGState *state, long long now)
 {
     if (!state) return;
@@ -32,6 +69,8 @@ void ug_state_defaults(UGState *state, long long now)
     state->remaining = (long long)UG_DEFAULT_USAGE_MINUTES * 60LL;
     state->lastWall = now;
     state->overrideUntil = 0;
+    state->recoverTenths = UG_RECOVER_DEFAULT_TENTHS;
+    state->idleTenths = 0;
 }
 
 void ug_state_startup(UGState *state, long long now)
@@ -98,12 +137,18 @@ int ug_tick(UGState *state, long long now, int screenOn, int unlocked)
         if (state->remaining <= 0) {
             state->phase = UGPhaseUsage;
             state->remaining = (long long)state->usageMinutes * 60LL;
+            state->idleTenths = 0;
             return events | UGEventBreakEnded;
         }
         return events;
     }
 
-    if (!screenOn || !unlocked) return events;
+    if (!screenOn || !unlocked) {
+        /* Idle wall time is not usage: it refills the allowance at the
+         * recovery factor, with no per-tick credit cap. */
+        ug_credit_idle(state, delta);
+        return events;
+    }
 
     if (delta > UG_MAX_CREDIT_SECONDS) delta = UG_MAX_CREDIT_SECONDS;
     if (delta > state->remaining) delta = state->remaining;
@@ -111,17 +156,26 @@ int ug_tick(UGState *state, long long now, int screenOn, int unlocked)
     if (state->remaining <= 0) {
         state->phase = UGPhaseBreak;
         state->remaining = (long long)state->breakMinutes * 60LL;
+        state->idleTenths = 0;
         return events | UGEventBreakBegan;
     }
     return events;
 }
 
-void ug_rebase_last_wall(UGState *state, long long now)
+void ug_recover_idle_and_rebase(UGState *state, long long now)
 {
     if (!state) return;
-    /* Usage-only: the inactive gap is deliberately not credited, so the child
-     * gets no free seconds just for unlocking the device. */
-    if (state->phase == UGPhaseUsage) state->lastWall = now;
+    /* A break elapses in real time; its anchor must not move. */
+    if (state->phase != UGPhaseUsage) return;
+    if (!state->enabled) {
+        state->lastWall = now;
+        return;
+    }
+    /* ug_tick owns the pause boundary: crediting across a just-expired pause
+     * would hand out the pause itself. */
+    if (state->overrideUntil > 0) return;
+    if (now > state->lastWall) ug_credit_idle(state, now - state->lastWall);
+    state->lastWall = now;
 }
 
 int ug_is_locked(const UGState *state, long long now)
@@ -154,6 +208,7 @@ void ug_reset(UGState *state, long long now)
     state->remaining = (long long)state->usageMinutes * 60LL;
     state->lastWall = now;
     state->overrideUntil = 0;
+    state->idleTenths = 0;
 }
 
 void ug_start_break(UGState *state, long long now)
@@ -163,6 +218,7 @@ void ug_start_break(UGState *state, long long now)
     state->remaining = (long long)state->breakMinutes * 60LL;
     state->lastWall = now;
     state->overrideUntil = 0;
+    state->idleTenths = 0;
 }
 
 void ug_pause(UGState *state, long long now, int minutes)
@@ -192,6 +248,7 @@ void ug_set_enabled(UGState *state, int enabled, long long now)
     if (!state) return;
     state->enabled = enabled ? 1 : 0;
     state->lastWall = now;
+    if (!state->enabled) state->idleTenths = 0;
 }
 
 void ug_set_usage_minutes(UGState *state, int minutes)
@@ -214,6 +271,68 @@ void ug_set_break_minutes(UGState *state, int minutes)
     }
 }
 
+void ug_set_recover_tenths(UGState *state, int tenths)
+{
+    if (!state) return;
+    state->recoverTenths = ug_snap_recover_tenths(tenths);
+    if (state->idleTenths > (long long)state->recoverTenths) {
+        state->idleTenths = (long long)state->recoverTenths;
+    }
+}
+
+size_t ug_format_recover_factor(int tenths, char *buffer, size_t capacity)
+{
+    int written;
+
+    if (!buffer || capacity == 0) return 0;
+    if (tenths < 0) tenths = 0;
+    written = snprintf(buffer, capacity, "%d,%d", tenths / 10, tenths % 10);
+    if (written < 0 || (size_t)written >= capacity) {
+        buffer[0] = '\0';
+        return 0;
+    }
+    return (size_t)written;
+}
+
+int ug_parse_recover_factor(const char *text, int *tenths)
+{
+    const char *start;
+    const char *end;
+    int whole;
+    int fraction = 0;
+    int result;
+
+    if (!text || !tenths) return 0;
+
+    start = text;
+    end = text + strlen(text);
+    while (start < end && *start == ' ') start++;
+    while (end > start && end[-1] == ' ') end--;
+    if (start == end) return 0;
+
+    /* Integer part: exactly one digit. */
+    if (*start < '0' || *start > '9') return 0;
+    whole = *start - '0';
+    start++;
+
+    if (start < end) {
+        /* Optional separator plus exactly one fractional digit. */
+        if (end - start != 2) return 0;
+        if (start[0] != ',' && start[0] != '.') return 0;
+        if (start[1] < '0' || start[1] > '9') return 0;
+        fraction = start[1] - '0';
+    }
+
+    result = whole * 10 + fraction;
+    if (result < UG_RECOVER_MIN_TENTHS || result > UG_RECOVER_MAX_TENTHS) {
+        return 0;
+    }
+    if (result % UG_RECOVER_STEP_TENTHS != 0) return 0;
+
+    *tenths = result;
+    return 1;
+}
+
 size_t ug_serialize(const UGState *state, char *buffer, size_t capacity)
 {
     int written;
@@ -222,14 +341,16 @@ size_t ug_serialize(const UGState *state, char *buffer, size_t capacity)
 
     written = snprintf(buffer, capacity,
                        "v=1;enabled=%d;phase=%d;usage=%d;brk=%d;"
-                       "rem=%lld;last=%lld;ovr=%lld;",
+                       "rem=%lld;last=%lld;ovr=%lld;rec=%d;idle=%lld;",
                        state->enabled ? 1 : 0,
                        state->phase == UGPhaseBreak ? 1 : 0,
                        state->usageMinutes,
                        state->breakMinutes,
                        state->remaining,
                        state->lastWall,
-                       state->overrideUntil);
+                       state->overrideUntil,
+                       state->recoverTenths,
+                       state->idleTenths);
     if (written < 0 || (size_t)written >= capacity) {
         buffer[0] = '\0';
         return 0;
@@ -246,7 +367,8 @@ static int ug_key_equals(const char *key, size_t keyLength, const char *literal)
 static int ug_key_is_known(const char *key, size_t length)
 {
     static const char *const keys[] = {
-        "v", "enabled", "phase", "usage", "brk", "rem", "last", "ovr"
+        "v", "enabled", "phase", "usage", "brk", "rem", "last", "ovr",
+        "rec", "idle"
     };
     size_t index;
 
@@ -337,6 +459,11 @@ int ug_deserialize(UGState *state, const char *text, long long now)
             parsed.lastWall = value;
         } else if (ug_key_equals(cursor, (size_t)(equals - cursor), "ovr")) {
             parsed.overrideUntil = value > 0 ? value : 0;
+        } else if (ug_key_equals(cursor, (size_t)(equals - cursor), "rec")) {
+            parsed.recoverTenths = (int)(value > 1000 ? 1000
+                                                 : (value < -1000 ? -1000 : value));
+        } else if (ug_key_equals(cursor, (size_t)(equals - cursor), "idle")) {
+            parsed.idleTenths = value;
         }
 
         cursor = (*fieldEnd == ';') ? fieldEnd + 1 : fieldEnd;
@@ -356,6 +483,14 @@ int ug_deserialize(UGState *state, const char *text, long long now)
      * wound back between the save and the load. */
     if (parsed.overrideUntil > parsed.lastWall + (long long)UG_MAX_MINUTES * 60LL) {
         parsed.overrideUntil = parsed.lastWall + (long long)UG_MAX_MINUTES * 60LL;
+    }
+    /* Recovery values are normalized after the whole text is read, so key
+     * order cannot matter: rec is clamped/snapped first, then idle is bounded
+     * by the resulting factor. */
+    parsed.recoverTenths = ug_snap_recover_tenths(parsed.recoverTenths);
+    if (parsed.idleTenths < 0) parsed.idleTenths = 0;
+    if (parsed.idleTenths > (long long)parsed.recoverTenths) {
+        parsed.idleTenths = (long long)parsed.recoverTenths;
     }
 
     *state = parsed;

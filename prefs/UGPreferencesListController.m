@@ -27,6 +27,7 @@ enum {
     kUGAlertTagConfirmPIN = 105,
     kUGAlertTagNotice = 106,
     kUGAlertTagRespring = 107,
+    kUGAlertTagEditRecover = 108,
     kUGAlertTagWizardWelcome = 111,
     kUGAlertTagWizardPIN = 112,
     kUGAlertTagWizardConfirmPIN = 113,
@@ -85,6 +86,14 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     return YES;
 }
 
+/* "×" + the factor as "2,5". Shared by the row built at load and its refresh. */
+static NSString *UGFormatRecoverFactor(int tenths)
+{
+    char buffer[16];
+    ug_format_recover_factor(tenths, buffer, sizeof buffer);
+    return [NSString stringWithFormat:@"×%s", buffer];
+}
+
 @implementation UGPreferencesListController {
     UGSettingsIPC *_ipc;
     UGState _state;
@@ -101,6 +110,7 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     PSSpecifier *_runtimeTextSpecifier;
     PSSpecifier *_editUsageSpecifier;
     PSSpecifier *_editBreakSpecifier;
+    PSSpecifier *_editRecoverSpecifier;
     PSSpecifier *_pinButtonSpecifier;
     PSSpecifier *_requirePINSpecifier;
 
@@ -426,6 +436,9 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
         [NSString stringWithFormat:@"Utilizare (minute): %d", _state.usageMinutes]];
     [_editBreakSpecifier setName:
         [NSString stringWithFormat:@"Pauză (minute): %d", _state.breakMinutes]];
+    [_editRecoverSpecifier setName:
+        [NSString stringWithFormat:@"Recuperare: %@",
+                                    UGFormatRecoverFactor(_state.recoverTenths)]];
     [_pinButtonSpecifier setName:
         ([[self ugIPC] hasPIN] ? @"Schimbă codul PIN" : @"Setează un cod PIN")];
     [_requirePINSpecifier setProperty:[NSNumber numberWithBool:[[self ugIPC] hasPIN]]
@@ -543,6 +556,13 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
                                                 action:@selector(ugEditBreakMinutes)]
                       as:@"limits.break"];
     [rows addObject:_editBreakSpecifier];
+    _editRecoverSpecifier =
+        [self ugIdentify:[self ugButtonSpecifierNamed:
+                            [NSString stringWithFormat:@"Recuperare: %@",
+                                                        UGFormatRecoverFactor(_state.recoverTenths)]
+                                                action:@selector(ugEditRecover)]
+                      as:@"limits.recover"];
+    [rows addObject:_editRecoverSpecifier];
 
     /* Acțiuni */
     [rows addObject:[self ugIdentify:[self ugGroupSpecifierNamed:@"Acțiuni"]
@@ -1111,6 +1131,12 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self requireAuthorizationThen:^{ [self presentBreakEditor]; }];
 }
 
+- (void)ugEditRecover
+{
+    UGTrace(@"list action: edit recover factor");
+    [self requireAuthorizationThen:^{ [self presentRecoverEditor]; }];
+}
+
 - (void)presentUsageEditor
 {
     UGTrace(@"list presentUsageEditor");
@@ -1171,6 +1197,47 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self ugApplyChange:^(UGState *state) {
         if (usage) ug_set_usage_minutes(state, minutes);
         else ug_set_break_minutes(state, minutes);
+    }];
+}
+
+- (void)presentRecoverEditor
+{
+    UGTrace(@"list presentRecoverEditor");
+
+    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Recuperare"
+                                                   message:@"Câte minute cu telefonul nefolosit (stins sau blocat) dau 1 minut de utilizare. Între 1,0 și 5,0, din 0,5 în 0,5."
+                                                  delegate:self
+                                         cancelButtonTitle:@"Anulează"
+                                         otherButtonTitles:@"Salvează", nil];
+    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
+    alert.tag = kUGAlertTagEditRecover;
+
+    char buffer[16];
+    ug_format_recover_factor(_state.recoverTenths, buffer, sizeof buffer);
+    UITextField *field = [alert textFieldAtIndex:0];
+    field.keyboardType = UIKeyboardTypeDecimalPad;
+    field.text = [NSString stringWithUTF8String:buffer];
+
+    [self presentAlert:alert];
+}
+
+- (void)handleRecoverAlert:(UIAlertView *)alertView
+{
+    UGTrace(@"list handleRecoverAlert");
+
+    if ([self authorizationRequired]) return;
+
+    int tenths = 0;
+    NSString *text = [[alertView textFieldAtIndex:0] text];
+    if (text == nil || !ug_parse_recover_factor([text UTF8String], &tenths)) {
+        [self showNotice:@"Introdu o valoare între 1,0 și 5,0, din 0,5 în 0,5."
+                   title:@"Valoare invalidă"
+                  resume:^{ [self presentRecoverEditor]; }];
+        return;
+    }
+
+    [self ugApplyChange:^(UGState *state) {
+        ug_set_recover_tenths(state, tenths);
     }];
 }
 
@@ -1600,6 +1667,10 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
 
         case kUGAlertTagEditBreak:
             if (!cancelled) [self handleLimitAlert:alertView usage:NO];
+            break;
+
+        case kUGAlertTagEditRecover:
+            if (!cancelled) [self handleRecoverAlert:alertView];
             break;
 
         case kUGAlertTagNewPIN:

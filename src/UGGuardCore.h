@@ -18,6 +18,13 @@
  * free minute after the phone wakes from sleep. */
 #define UG_MAX_CREDIT_SECONDS 2
 
+/* Idle recovery factor, in tenths: idle seconds are divided by this to credit
+ * usage seconds. Default ×2.0, range ×1.0 .. ×5.0 in steps of 0.5. */
+#define UG_RECOVER_DEFAULT_TENTHS 20
+#define UG_RECOVER_MIN_TENTHS     10
+#define UG_RECOVER_MAX_TENTHS     50
+#define UG_RECOVER_STEP_TENTHS     5
+
 #define UG_DEFAULT_USAGE_MINUTES 20
 #define UG_DEFAULT_BREAK_MINUTES 30
 #define UG_MIN_MINUTES 1
@@ -43,6 +50,8 @@ typedef struct {
     long long remaining;    /* seconds left in the current phase */
     long long lastWall;     /* wall clock (epoch seconds) of the last tick */
     long long overrideUntil;/* wall clock when the parent override expires; 0 = none */
+    int recoverTenths;      /* idle seconds per usage second ×10, 10..50 */
+    long long idleTenths;   /* leftover idle time waiting for a whole credit second */
 } UGState;
 
 /* Fresh state: enabled, usage phase, configured durations, full allowance. */
@@ -52,19 +61,22 @@ void ug_state_defaults(UGState *state, long long now);
  * for the downtime; an interrupted break continues to elapse in real time. */
 void ug_state_startup(UGState *state, long long now);
 
-/* Advances the machine. screenOn/unlocked gate usage accrual only; a break
- * always elapses in real time. A parent override is anchored in wall time: it
+/* Advances the machine. screenOn/unlocked gate usage accrual: when the device
+ * is idle (screen off or locked) the elapsed wall time is credited back to the
+ * usage allowance at the recovery factor instead of being spent; a break always
+ * elapses in real time. A parent override is anchored in wall time: it
  * expires at exactly overrideUntil, so the break it paused still ends on time,
  * and a backwards clock jump shrinks it instead of extending it. Returns a
  * mask of UGEvent bits. */
 int ug_tick(UGState *state, long long now, int screenOn, int unlocked);
 
-/* Inactive -> active transition: moves the usage-phase anchor to `now` without
- * crediting the inactive gap. Call it when the device becomes usable again
- * (screen off or locked to screen on and unlocked) so the next tick cannot
- * spend the per-tick credit cap on time the child was not using the phone.
- * A break keeps its anchor: it elapses in real time regardless. */
-void ug_rebase_last_wall(UGState *state, long long now);
+/* Inactive -> active transition. In the usage phase the inactive gap is
+ * credited back as usage allowance at the recovery factor (capped at the
+ * configured duration), then the anchor moves to `now`: the inactive gap is
+ * idle time, not usage spent. While disabled only the anchor moves; a live
+ * pause is left untouched because ug_tick owns its expiry boundary. A break
+ * keeps its anchor: it elapses in real time regardless. */
+void ug_recover_idle_and_rebase(UGState *state, long long now);
 
 /* True when the overlay must be visible. */
 int ug_is_locked(const UGState *state, long long now);
@@ -86,6 +98,18 @@ void ug_resume(UGState *state, long long now);
 void ug_set_enabled(UGState *state, int enabled, long long now);
 void ug_set_usage_minutes(UGState *state, int minutes);
 void ug_set_break_minutes(UGState *state, int minutes);
+
+/* Sets the idle recovery factor, clamped to 10..50 and snapped to a multiple
+ * of 5 (×1.0 .. ×5.0 in 0.5 steps). */
+void ug_set_recover_tenths(UGState *state, int tenths);
+
+/* Formats the factor as "2,5" (comma decimal separator). Returns the number
+ * of bytes written (excluding the NUL), or 0 when the buffer is too small. */
+size_t ug_format_recover_factor(int tenths, char *buffer, size_t capacity);
+
+/* Strictly parses "1", "2,5" or "2.5" into tenths. Accepts only 10..50 that
+ * are multiples of 5; returns 1 on success, 0 otherwise. */
+int ug_parse_recover_factor(const char *text, int *tenths);
 
 /* "key=value;" text form. Returns the number of bytes written (excluding the
  * NUL), or 0 when the buffer is too small. */

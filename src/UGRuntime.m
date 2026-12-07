@@ -525,15 +525,16 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 
 /*
  * The 1 Hz timer stops while the device sleeps, so the first tick after an
- * unlock sees a huge gap and would credit UG_MAX_CREDIT_SECONDS of it even
- * though nothing was used. Whenever the device goes from inactive (screen off
- * or locked) to active, move the usage anchor to now: the inactive gap is not
- * usage. Breaks are unaffected: they elapse in real time by design.
+ * unlock sees a huge gap. Whenever the device goes from inactive (screen off
+ * or locked) to active, hand that gap to ug_recover_idle_and_rebase: in the
+ * usage phase it is credited back at the recovery factor (capped at the
+ * allowance) instead of being discarded or spent through the per-tick credit
+ * cap. Breaks are unaffected: they elapse in real time by design.
  */
 - (void)rebaseClockIfBecameActive:(BOOL)wasActive
 {
     if (!wasActive && _screenOn && _unlocked) {
-        ug_rebase_last_wall(&_state, UGNowSeconds());
+        ug_recover_idle_and_rebase(&_state, UGNowSeconds());
     }
 }
 

@@ -28,7 +28,8 @@ enum {
 enum {
     kUGLimitRowUsage = 0,
     kUGLimitRowBreak = 1,
-    kUGLimitRowCount = 2
+    kUGLimitRowRecover = 2,
+    kUGLimitRowCount = 3
 };
 
 enum {
@@ -79,6 +80,7 @@ enum {
     kUGAlertTagConfirmPIN = 105,
     kUGAlertTagNotice = 106,
     kUGAlertTagRespring = 107,
+    kUGAlertTagEditRecover = 108,
     kUGAlertTagWizardWelcome = 111,
     kUGAlertTagWizardPIN = 112,
     kUGAlertTagWizardConfirmPIN = 113,
@@ -124,6 +126,14 @@ static NSString *UGFormatSeconds(long long seconds)
     char buffer[16];
     ug_format_mmss(seconds > 0 ? seconds : 0, buffer, sizeof buffer);
     return [NSString stringWithUTF8String:buffer];
+}
+
+/* Recovery factor as shown in the limits row: "×2,0". */
+static NSString *UGFormatRecoverFactor(int tenths)
+{
+    char buffer[8];
+    ug_format_recover_factor(tenths, buffer, sizeof buffer);
+    return [NSString stringWithFormat:@"×%s", buffer];
 }
 
 /* Strict decimal 1...240; "12a" and "0" are both rejected. */
@@ -1006,6 +1016,9 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
                     return [self valueCellWithTitle:@"Pauză (minute)"
                                              detail:[NSString stringWithFormat:@"%d",
                                                      _state.breakMinutes]];
+                case kUGLimitRowRecover:
+                    return [self valueCellWithTitle:@"Recuperare"
+                                             detail:UGFormatRecoverFactor(_state.recoverTenths)];
                 default:
                     break;
             }
@@ -1117,6 +1130,7 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
         case kUGSectionLimits:
             if (indexPath.row == kUGLimitRowUsage) [self beginEditingUsageMinutes];
             else if (indexPath.row == kUGLimitRowBreak) [self beginEditingBreakMinutes];
+            else if (indexPath.row == kUGLimitRowRecover) [self beginEditingRecoverFactor];
             break;
 
         case kUGSectionActions:
@@ -1353,6 +1367,13 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self requireAuthorizationThen:^{ [self presentBreakEditor]; }];
 }
 
+- (void)beginEditingRecoverFactor
+{
+    UGTrace(@"beginEditingRecoverFactor");
+
+    [self requireAuthorizationThen:^{ [self presentRecoverEditor]; }];
+}
+
 - (void)presentUsageEditor
 {
     UGTrace(@"presentUsageEditor");
@@ -1391,6 +1412,29 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self presentAlert:alert];
 }
 
+- (void)presentRecoverEditor
+{
+    UGTrace(@"presentRecoverEditor");
+
+    char factor[8];
+    ug_format_recover_factor(_state.recoverTenths, factor, sizeof factor);
+
+    UIAlertView *alert = [[UIAlertView alloc]
+                          initWithTitle:@"Recuperare"
+                                message:@"Câte minute cu telefonul nefolosit (stins sau blocat) dau 1 minut de utilizare. Între 1,0 și 5,0, din 0,5 în 0,5."
+                               delegate:self
+                      cancelButtonTitle:@"Anulează"
+                      otherButtonTitles:@"Salvează", nil];
+    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
+    alert.tag = kUGAlertTagEditRecover;
+
+    UITextField *field = [alert textFieldAtIndex:0];
+    field.keyboardType = UIKeyboardTypeDecimalPad;
+    field.text = [NSString stringWithUTF8String:factor];
+
+    [self presentAlert:alert];
+}
+
 - (void)handleLimitAlert:(UIAlertView *)alertView usage:(BOOL)usage
 {
     UGTrace(@"handleLimitAlert: usage=%d", (int)usage);
@@ -1413,6 +1457,28 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self applyChange:^(UGState *state) {
         if (usage) ug_set_usage_minutes(state, minutes);
         else ug_set_break_minutes(state, minutes);
+    }];
+}
+
+- (void)handleRecoverAlert:(UIAlertView *)alertView
+{
+    UGTrace(@"handleRecoverAlert");
+
+    /* Same guard as the minute editors: an alert that outlived its
+     * authorization must not write. */
+    if ([self authorizationRequired]) return;
+
+    int tenths = 0;
+    const char *text = [[[alertView textFieldAtIndex:0] text] UTF8String];
+    if (text == NULL || !ug_parse_recover_factor(text, &tenths)) {
+        [self showNotice:@"Introdu o valoare între 1,0 și 5,0, din 0,5 în 0,5."
+                   title:@"Valoare invalidă"
+                  resume:^{ [self presentRecoverEditor]; }];
+        return;
+    }
+
+    [self applyChange:^(UGState *state) {
+        ug_set_recover_tenths(state, tenths);
     }];
 }
 
@@ -1826,6 +1892,10 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
 
         case kUGAlertTagEditBreak:
             if (!cancelled) [self handleLimitAlert:alertView usage:NO];
+            break;
+
+        case kUGAlertTagEditRecover:
+            if (!cancelled) [self handleRecoverAlert:alertView];
             break;
 
         case kUGAlertTagNewPIN:
