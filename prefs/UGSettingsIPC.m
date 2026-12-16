@@ -68,6 +68,11 @@ static NSNumber *UGNumberIn(NSDictionary *dictionary, NSString *key)
     notify_post([kUGNotifyTestOverlay UTF8String]);
 }
 
+- (void)postTestSleepOverlay
+{
+    notify_post([kUGNotifyTestSleep UTF8String]);
+}
+
 #pragma mark - Runtime status
 
 - (NSDictionary *)statusSnapshot

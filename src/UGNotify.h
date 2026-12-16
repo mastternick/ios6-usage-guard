@@ -15,6 +15,9 @@
 /* Preferences pane -> SpringBoard: preview the break overlay for 5 seconds. */
 #define kUGNotifyTestOverlay @"org.usageguard.timer.testoverlay"
 
+/* Preferences pane -> SpringBoard: preview the sleep overlay for 5 seconds. */
+#define kUGNotifyTestSleep @"org.usageguard.timer.testsleep"
+
 /* SpringBoard -> Preferences pane: the status file was rewritten. */
 #define kUGNotifyStatusChanged @"org.usageguard.timer.statuschanged"
 

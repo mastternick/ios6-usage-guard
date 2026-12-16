@@ -1,8 +1,18 @@
 #import "UGParentPanel.h"
 
 #import <QuartzCore/QuartzCore.h>
+#import <time.h>
 
 #import "UGPrefs.h"
+
+static int UGPanelMinuteOfDay(long long now)
+{
+    time_t seconds = (time_t)now;
+    struct tm local;
+
+    if (!localtime_r(&seconds, &local)) return 0;
+    return local.tm_hour * 60 + local.tm_min;
+}
 
 typedef enum {
     UGPanelModeGate = 0,
@@ -44,10 +54,15 @@ static const NSUInteger kUGPINMaxLength = 8;
 
     UIView *_panelView;
     UILabel *_panelStatus;
+    UILabel *_sleepStatusLabel;
     UILabel *_usageValue;
     UILabel *_breakValue;
     UILabel *_recoverValue;
     UISwitch *_enabledSwitch;
+    UIButton *_startBreakButton;
+    UIButton *_resetButton;
+    UIButton *_changePINButton;
+    UIButton *_sleepDismissButton;
 }
 
 - (id)initWithDelegate:(id<UGParentPanelDelegate>)delegate
@@ -245,12 +260,20 @@ static const NSUInteger kUGPINMaxLength = 8;
                                              tag:0
                                           action:@selector(closeTapped:)]];
 
-    _panelStatus = [self labelWithFrame:CGRectMake(16.0f, 64.0f, 288.0f, 42.0f)
+    _panelStatus = [self labelWithFrame:CGRectMake(16.0f, 60.0f, 288.0f, 28.0f)
                                    font:[UIFont systemFontOfSize:15.0f]
                                   color:light
                               alignment:NSTextAlignmentLeft];
     _panelStatus.numberOfLines = 2;
     [_panelView addSubview:_panelStatus];
+
+    _sleepStatusLabel = [self labelWithFrame:CGRectMake(16.0f, 88.0f, 288.0f, 18.0f)
+                                       font:[UIFont systemFontOfSize:12.0f]
+                                      color:accent
+                                  alignment:NSTextAlignmentLeft];
+    _sleepStatusLabel.text = @"";
+    _sleepStatusLabel.hidden = YES;
+    [_panelView addSubview:_sleepStatusLabel];
 
     UILabel *usageLabel = [self labelWithFrame:CGRectMake(16.0f, 110.0f, 148.0f, 36.0f)
                                           font:[UIFont systemFontOfSize:15.0f]
@@ -353,18 +376,28 @@ static const NSUInteger kUGPINMaxLength = 8;
         [_panelView addSubview:button];
     }
 
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 337.0f, 288.0f, 40.0f)
-                                           title:@"Începe pauza acum"
-                                             tag:0
-                                          action:@selector(startBreakTapped:)]];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 381.0f, 288.0f, 40.0f)
-                                           title:@"Resetează ciclul"
-                                             tag:0
-                                          action:@selector(resetTapped:)]];
-    [_panelView addSubview:[self buttonWithFrame:CGRectMake(16.0f, 425.0f, 288.0f, 40.0f)
-                                           title:@"Schimbă codul PIN"
-                                             tag:0
-                                          action:@selector(changePINTapped:)]];
+    _sleepDismissButton = [self buttonWithFrame:CGRectMake(16.0f, 337.0f, 288.0f, 32.0f)
+                                          title:@"Oprește somnul"
+                                            tag:0
+                                         action:@selector(sleepDismissTapped:)];
+    _sleepDismissButton.hidden = YES;
+    [_panelView addSubview:_sleepDismissButton];
+
+    _startBreakButton = [self buttonWithFrame:CGRectMake(16.0f, 337.0f, 288.0f, 40.0f)
+                                        title:@"Începe pauza acum"
+                                          tag:0
+                                       action:@selector(startBreakTapped:)];
+    [_panelView addSubview:_startBreakButton];
+    _resetButton = [self buttonWithFrame:CGRectMake(16.0f, 381.0f, 288.0f, 40.0f)
+                                   title:@"Resetează ciclul"
+                                     tag:0
+                                  action:@selector(resetTapped:)];
+    [_panelView addSubview:_resetButton];
+    _changePINButton = [self buttonWithFrame:CGRectMake(16.0f, 425.0f, 288.0f, 40.0f)
+                                       title:@"Schimbă codul PIN"
+                                         tag:0
+                                      action:@selector(changePINTapped:)];
+    [_panelView addSubview:_changePINButton];
     [self.view addSubview:_panelView];
 
     _gateView.hidden = YES;
@@ -422,7 +455,14 @@ static const NSUInteger kUGPINMaxLength = 8;
 
 - (void)refreshStatus
 {
+    long long now;
+    int minuteOfDay;
+    BOOL sleepActive;
+
     if (!_panelStatus) return;
+    now = UGNowSeconds();
+    minuteOfDay = UGPanelMinuteOfDay(now);
+    sleepActive = ug_sleep_active(&_state, now, minuteOfDay) ? YES : NO;
 
     {
         char mmss[16];
@@ -436,13 +476,45 @@ static const NSUInteger kUGPINMaxLength = 8;
         }
 
         {
-            long long overrideLeft = ug_override_remaining(&_state, UGNowSeconds());
+            long long overrideLeft = ug_override_remaining(&_state, now);
             if (overrideLeft > 0) {
                 ug_format_mmss(overrideLeft, mmss, sizeof mmss);
                 status = [status stringByAppendingFormat:@" · PIN %s", mmss];
             }
         }
         _panelStatus.text = status;
+    }
+
+    _sleepStatusLabel.hidden = !sleepActive;
+    _sleepDismissButton.hidden = !sleepActive;
+    if (sleepActive) {
+        long long endEpoch = ug_sleep_next_end_epoch(&_state, now, minuteOfDay);
+        time_t seconds = (time_t)endEpoch;
+        struct tm local;
+        int endMinute = _state.sleepEndMinute;
+        char hhmm[8];
+
+        if (localtime_r(&seconds, &local)) {
+            endMinute = local.tm_hour * 60 + local.tm_min;
+        }
+        if (ug_format_hhmm(endMinute, hhmm, sizeof hhmm) == 0) {
+            hhmm[0] = '\0';
+        }
+        _sleepStatusLabel.text = [NSString stringWithFormat:
+            @"Somn activ · pisica doarme până la %s", hhmm];
+    } else {
+        _sleepStatusLabel.text = @"";
+    }
+
+    if (sleepActive) {
+        _sleepDismissButton.frame = CGRectMake(16.0f, 337.0f, 288.0f, 32.0f);
+        _startBreakButton.frame = CGRectMake(16.0f, 373.0f, 288.0f, 32.0f);
+        _resetButton.frame = CGRectMake(16.0f, 409.0f, 288.0f, 32.0f);
+        _changePINButton.frame = CGRectMake(16.0f, 445.0f, 288.0f, 32.0f);
+    } else {
+        _startBreakButton.frame = CGRectMake(16.0f, 337.0f, 288.0f, 40.0f);
+        _resetButton.frame = CGRectMake(16.0f, 381.0f, 288.0f, 40.0f);
+        _changePINButton.frame = CGRectMake(16.0f, 425.0f, 288.0f, 40.0f);
     }
 
     _usageValue.text = [NSString stringWithFormat:@"%d", _state.usageMinutes];
@@ -653,6 +725,14 @@ static const NSUInteger kUGPINMaxLength = 8;
 {
     (void)sender;
     ug_start_break(&_state, UGNowSeconds());
+    [self commitState];
+}
+
+- (void)sleepDismissTapped:(id)sender
+{
+    long long now = UGNowSeconds();
+    (void)sender;
+    ug_sleep_dismiss(&_state, now, UGPanelMinuteOfDay(now));
     [self commitState];
 }
 

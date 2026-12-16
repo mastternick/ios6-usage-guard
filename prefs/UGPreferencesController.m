@@ -1,5 +1,7 @@
 #import "UGPreferencesController.h"
 
+#import <time.h>
+
 #import "UGGuardCore.h"
 #import "UGPrefs.h"
 #import "UGSettingsIPC.h"
@@ -10,10 +12,11 @@
 enum {
     kUGSectionStatus = 0,
     kUGSectionLimits = 1,
-    kUGSectionActions = 2,
-    kUGSectionSecurity = 3,
-    kUGSectionInformation = 4,
-    kUGSectionCount = 5
+    kUGSectionSleep = 2,
+    kUGSectionActions = 3,
+    kUGSectionSecurity = 4,
+    kUGSectionInformation = 5,
+    kUGSectionCount = 6
 };
 
 enum {
@@ -22,7 +25,8 @@ enum {
     kUGStatusRowUsageLeft = 2,
     kUGStatusRowBreakLeft = 3,
     kUGStatusRowRuntime = 4,
-    kUGStatusRowCount = 5
+    kUGStatusRowSleep = 5,
+    kUGStatusRowCount = 6
 };
 
 enum {
@@ -33,6 +37,13 @@ enum {
 };
 
 enum {
+    kUGSleepRowEnabled = 0,
+    kUGSleepRowStart = 1,
+    kUGSleepRowEnd = 2,
+    kUGSleepRowCount = 3
+};
+
+enum {
     kUGActionRowStartBreak = 0,
     kUGActionRowReset = 1,
     kUGActionRowPause15 = 2,
@@ -40,7 +51,8 @@ enum {
     kUGActionRowPause60 = 4,
     kUGActionRowResume = 5,
     kUGActionRowTestOverlay = 6,
-    kUGActionRowCount = 7
+    kUGActionRowTestSleep = 7,
+    kUGActionRowCount = 8
 };
 
 enum {
@@ -69,7 +81,8 @@ enum {
 /* Switch tags survive cell reuse; the action stays attached to the switch. */
 enum {
     kUGSwitchTagEnabled = 41,
-    kUGSwitchTagRequirePIN = 42
+    kUGSwitchTagRequirePIN = 42,
+    kUGSwitchTagSleepEnabled = 43
 };
 
 enum {
@@ -81,6 +94,8 @@ enum {
     kUGAlertTagNotice = 106,
     kUGAlertTagRespring = 107,
     kUGAlertTagEditRecover = 108,
+    kUGAlertTagEditSleepStart = 109,
+    kUGAlertTagEditSleepEnd = 110,
     kUGAlertTagWizardWelcome = 111,
     kUGAlertTagWizardPIN = 112,
     kUGAlertTagWizardConfirmPIN = 113,
@@ -154,6 +169,13 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     if (value < UG_MIN_MINUTES || value > UG_MAX_MINUTES) return NO;
     if (minutes) *minutes = (int)value;
     return YES;
+}
+
+static NSString *UGFormatHHMM(int minuteOfDay)
+{
+    char buffer[16];
+    ug_format_hhmm(minuteOfDay, buffer, sizeof buffer);
+    return [NSString stringWithUTF8String:buffer];
 }
 
 #ifdef UG_HOST_APP
@@ -567,9 +589,11 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     NSNumber *killSwitch = [_status objectForKey:@"KillSwitch"];
     NSNumber *inert = [_status objectForKey:@"Inert"];
     NSNumber *debug = [_status objectForKey:@"DebugLogging"];
+    NSNumber *sleepActive = [_status objectForKey:@"SleepActive"];
+    NSNumber *sleepUntil = [_status objectForKey:@"SleepUntil"];
 
     return [NSString stringWithFormat:
-            @"%d|%d|%lld|%lld|%d|%d|%ld|%ld|%d|%d|%d|%ld|%ld|%ld|%ld|%d|%lld|%@",
+            @"%d|%d|%lld|%lld|%d|%d|%ld|%ld|%d|%d|%d|%ld|%ld|%ld|%ld|%d|%lld|%@|%d|%d|%d|%d|%lld",
             _state.enabled, _state.phase, _state.remaining, _state.overrideUntil,
             _state.usageMinutes, _state.breakMinutes,
             (long)(pid ? [pid longLongValue] : -1),
@@ -580,7 +604,10 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
             (long)[_ipc hasPIN], (long)[_ipc requirePIN],
             (long)[_ipc setupComplete], (long)[_ipc lockoutRemaining],
             [_ipc runtimeIsLive] ? 1 : 0, [self statusAgeSeconds],
-            [_ipc runtimeVerdict]];
+            [_ipc runtimeVerdict],
+            _state.sleepEnabled, _state.sleepStartMinute, _state.sleepEndMinute,
+            (sleepActive ? [sleepActive boolValue] : -1),
+            (long long)(sleepUntil ? [sleepUntil longLongValue] : -1)];
 }
 
 #pragma mark - State descriptions
@@ -602,6 +629,34 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     if ([self runtimeReportsInert]) return @"Disponibil";
 
     return @"Activ";
+}
+
+- (NSString *)sleepDescription
+{
+    if (!_state.sleepEnabled) return @"Oprit";
+    if ([self runtimeReportsInert]) return @"Nu este activ";
+
+    if (![_ipc runtimeIsLive] || ![_ipc setupComplete]) {
+        return @"Nu este activ";
+    }
+
+    NSNumber *active = [_status objectForKey:@"SleepActive"];
+    if (![active isKindOfClass:[NSNumber class]] || ![active boolValue]) {
+        return @"Nu este activ";
+    }
+
+    NSNumber *until = [_status objectForKey:@"SleepUntil"];
+    if (![until isKindOfClass:[NSNumber class]]) return @"Nu este activ";
+
+    long long untilEpoch = [until longLongValue];
+    if (untilEpoch <= 0) return @"Nu este activ";
+
+    time_t timestamp = (time_t)untilEpoch;
+    struct tm local;
+    if (localtime_r(&timestamp, &local) == NULL) return @"Nu este activ";
+
+    int minuteOfDay = local.tm_hour * 60 + local.tm_min;
+    return [NSString stringWithFormat:@"Doarme până la %@", UGFormatHHMM(minuteOfDay)];
 }
 
 - (BOOL)runtimeReportsInert
@@ -805,6 +860,7 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     switch (section) {
         case kUGSectionStatus: return @"Status";
         case kUGSectionLimits: return @"Limite de timp";
+        case kUGSectionSleep: return @"Somn";
         case kUGSectionActions: return @"Acțiuni";
         case kUGSectionSecurity: return @"Securitate";
         case kUGSectionInformation: return @"Informații";
@@ -818,6 +874,7 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     switch (section) {
         case kUGSectionStatus: return kUGStatusRowCount;
         case kUGSectionLimits: return kUGLimitRowCount;
+        case kUGSectionSleep: return kUGSleepRowCount;
         case kUGSectionActions: return kUGActionRowCount;
         case kUGSectionSecurity: return kUGSecurityRowCount;
         case kUGSectionInformation: return kUGInformationRowCount;
@@ -1001,6 +1058,9 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
                                              detail:UGFormatSeconds([self breakSecondsLeft])];
                 case kUGStatusRowRuntime:
                     return [self textCellWithTitle:[self runtimeDescription]];
+                case kUGStatusRowSleep:
+                    return [self valueCellWithTitle:@"Somn"
+                                             detail:[self sleepDescription]];
                 default:
                     break;
             }
@@ -1024,6 +1084,25 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
             }
             break;
 
+        case kUGSectionSleep:
+            switch (indexPath.row) {
+                case kUGSleepRowEnabled:
+                    return [self switchCellWithTitle:@"Somn activ"
+                                                  on:_state.sleepEnabled != 0
+                                                 tag:kUGSwitchTagSleepEnabled
+                                              action:@selector(sleepSwitchChanged:)
+                                             enabled:YES];
+                case kUGSleepRowStart:
+                    return [self valueCellWithTitle:@"Ora de culcare"
+                                             detail:UGFormatHHMM(_state.sleepStartMinute)];
+                case kUGSleepRowEnd:
+                    return [self valueCellWithTitle:@"Ora de trezire"
+                                             detail:UGFormatHHMM(_state.sleepEndMinute)];
+                default:
+                    break;
+            }
+            break;
+
         case kUGSectionActions:
             switch (indexPath.row) {
                 case kUGActionRowStartBreak:
@@ -1040,6 +1119,8 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
                     return [self buttonCellWithTitle:@"Reia restricțiile"];
                 case kUGActionRowTestOverlay:
                     return [self buttonCellWithTitle:@"Testează ecranul de blocare"];
+                case kUGActionRowTestSleep:
+                    return [self buttonCellWithTitle:@"Testează ecranul de somn"];
                 default:
                     break;
             }
@@ -1133,6 +1214,11 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
             else if (indexPath.row == kUGLimitRowRecover) [self beginEditingRecoverFactor];
             break;
 
+        case kUGSectionSleep:
+            if (indexPath.row == kUGSleepRowStart) [self beginEditingSleepStart];
+            else if (indexPath.row == kUGSleepRowEnd) [self beginEditingSleepEnd];
+            break;
+
         case kUGSectionActions:
             [self performActionAtIndex:indexPath.row];
             break;
@@ -1216,6 +1302,31 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
     [self setRequirePIN:desired];
 }
 
+- (void)setSleepEnabled:(BOOL)enabled
+{
+    UGTrace(@"setSleepEnabled: %d", (int)enabled);
+
+    [self applyChange:^(UGState *state) {
+        ug_set_sleep_enabled(state, enabled ? 1 : 0);
+    }];
+}
+
+- (void)sleepSwitchChanged:(UISwitch *)sender
+{
+    UGTrace(@"sleepSwitchChanged: on=%d", (int)sender.isOn);
+
+    BOOL desired = sender.isOn;
+
+    if ([self authorizationRequired]) {
+        /* Show the persisted position until the PIN prompt accepts the change. */
+        [sender setOn:(_state.sleepEnabled != 0) animated:YES];
+        [self requireAuthorizationThen:^{ [self setSleepEnabled:desired]; }];
+        return;
+    }
+
+    [self setSleepEnabled:desired];
+}
+
 - (void)performActionAtIndex:(NSInteger)row
 {
     UGTrace(@"performActionAtIndex: row=%ld", (long)row);
@@ -1264,6 +1375,12 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
         case kUGActionRowTestOverlay: {
             /* Visual check only: no state, so no PIN and no persistence. */
             [_ipc postTestOverlay];
+            break;
+        }
+
+        case kUGActionRowTestSleep: {
+            /* Visual check only: no state, so no PIN and no persistence. */
+            [_ipc postTestSleepOverlay];
             break;
         }
 
@@ -1479,6 +1596,63 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
 
     [self applyChange:^(UGState *state) {
         ug_set_recover_tenths(state, tenths);
+    }];
+}
+
+#pragma mark - Sleep schedule
+
+- (void)beginEditingSleepStart
+{
+    UGTrace(@"beginEditingSleepStart");
+    [self requireAuthorizationThen:^{ [self presentSleepEditorStart:YES]; }];
+}
+
+- (void)beginEditingSleepEnd
+{
+    UGTrace(@"beginEditingSleepEnd");
+    [self requireAuthorizationThen:^{ [self presentSleepEditorStart:NO]; }];
+}
+
+- (void)presentSleepEditorStart:(BOOL)start
+{
+    UGTrace(@"presentSleepEditor: start=%d", (int)start);
+
+    UIAlertView *alert = [[UIAlertView alloc]
+                          initWithTitle:(start ? @"Ora de culcare" : @"Ora de trezire")
+                                message:@"Introdu ora în format 24h: HH:MM (de exemplu 21:00)."
+                               delegate:self
+                      cancelButtonTitle:@"Anulează"
+                      otherButtonTitles:@"Salvează", nil];
+    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
+    alert.tag = start ? kUGAlertTagEditSleepStart : kUGAlertTagEditSleepEnd;
+
+    UITextField *field = [alert textFieldAtIndex:0];
+    field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    field.text = UGFormatHHMM(start ? _state.sleepStartMinute : _state.sleepEndMinute);
+
+    [self presentAlert:alert];
+}
+
+- (void)handleSleepAlert:(UIAlertView *)alertView start:(BOOL)start
+{
+    UGTrace(@"handleSleepAlert: start=%d", (int)start);
+
+    /* Same guard as the minute editors: an alert that outlived its
+     * authorization must not write. */
+    if ([self authorizationRequired]) return;
+
+    int minute = 0;
+    const char *text = [[[alertView textFieldAtIndex:0] text] UTF8String];
+    if (text == NULL || !ug_parse_hhmm(text, &minute)) {
+        [self showNotice:@"Introdu ora în format 24h: HH:MM."
+                   title:@"Valoare invalidă"
+                  resume:^{ [self presentSleepEditorStart:start]; }];
+        return;
+    }
+
+    [self applyChange:^(UGState *state) {
+        if (start) ug_set_sleep_start_minute(state, minute);
+        else ug_set_sleep_end_minute(state, minute);
     }];
 }
 
@@ -1896,6 +2070,14 @@ static BOOL UGParseMinutes(NSString *text, int *minutes)
 
         case kUGAlertTagEditRecover:
             if (!cancelled) [self handleRecoverAlert:alertView];
+            break;
+
+        case kUGAlertTagEditSleepStart:
+            if (!cancelled) [self handleSleepAlert:alertView start:YES];
+            break;
+
+        case kUGAlertTagEditSleepEnd:
+            if (!cancelled) [self handleSleepAlert:alertView start:NO];
             break;
 
         case kUGAlertTagNewPIN:

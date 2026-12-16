@@ -27,6 +27,9 @@
 /* Asks SpringBoard to raise the break overlay for a moment. No state change. */
 - (void)postTestOverlay;
 
+/* Asks SpringBoard to preview the sleep screen for a moment. No state change. */
+- (void)postTestSleepOverlay;
+
 /* Runtime status file contents, or nil when it is missing or unreadable. */
 - (NSDictionary *)statusSnapshot;
 

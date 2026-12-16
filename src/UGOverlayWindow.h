@@ -30,6 +30,15 @@
  * it off restores the real break copy. */
 - (void)setTestMode:(BOOL)testMode;
 
+/* Sleep screen: night scene with a sleeping cat, the wake time and no dial
+ * controls. Takes priority over the break screen while active; toggling it off
+ * leaves the break screen hidden until updateLocked: is called. */
+- (void)updateSleepActive:(BOOL)active wakeMinute:(int)wakeMinute;
+
+/* Settings preview for the sleep screen: test copy plus a dismiss button and
+ * the parent-gate tap disabled. Toggling it off restores the real sleep copy. */
+- (void)setSleepTestMode:(BOOL)testMode;
+
 @end
 
 /* Window at UIWindowLevelAlert + 1000: above apps, alerts and the home screen. */

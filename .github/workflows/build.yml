@@ -70,7 +70,7 @@ jobs:
       - name: Verify version consistency
         run: |
           set -euo pipefail
-          want="1.0.11"
+          want="1.0.12"
           fail=0
 
           report() {  # $1 file, $2 extracted value, $3 label
@@ -565,6 +565,11 @@ jobs:
               "  until it ends",
               "- a parent with the PIN can end a break from the parent panel",
               "  (`Resetează ciclul`) and then use the Phone app normally",
+              "- optional nightly sleep schedule (`Somn`) in both the Settings pane and the",
+              "  configuration app: bedtime and wake time (21:00-07:00 default), a",
+              "  full-screen sleeping-cat night overlay, a `Testează ecranul de somn` preview,",
+              "  and a 7-tap + PIN parent panel action `Oprește somnul` for the current night;",
+              "  calls still hide the overlay and the use/break cycle is frozen while asleep",
               "- recovery without the PIN is unchanged: the kill switch",
               "  (`touch /var/mobile/Library/Preferences/org.usageguard.timer.disable`)",
               "  makes the tweak inert within a second, and",

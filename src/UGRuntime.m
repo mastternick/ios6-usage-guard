@@ -6,6 +6,7 @@
 #import <objc/runtime.h>
 #import <stdint.h>
 #import <stdlib.h>
+#import <time.h>
 #import <unistd.h>
 
 #import "UGGuardCore.h"
@@ -65,6 +66,15 @@ static volatile int sUGOverlayLocked = 0;
 /* notify(3) check tokens; -1 until the first successful registration. */
 static int sUGLockStateToken = -1;
 static int sUGBlankedToken = -1;
+
+static int UGLocalMinuteOfDay(long long now)
+{
+    time_t seconds = (time_t)now;
+    struct tm local;
+
+    if (!localtime_r(&seconds, &local)) return 0;
+    return local.tm_hour * 60 + local.tm_min;
+}
 
 static IMP UGOriginalImplementation(__unsafe_unretained id self, SEL selector)
 {
@@ -296,6 +306,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)handleSettingsChanged;
 - (BOOL)adoptDiskStateIfChanged;
 - (void)beginTestOverlay;
+- (void)beginTestSleepOverlay;
 - (void)updateTestOverlayAt:(long long)now;
 - (void)endTestOverlay;
 - (void)writeStatusIfNeeded:(BOOL)forced;
@@ -331,8 +342,11 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
     long long _lastStatusWriteWall;
     BOOL _statusFailureLogged;
 
+    BOOL _sleepActive;
+
     /* Settings preview: the real state machine is untouched by it. */
     BOOL _testModeActive;
+    BOOL _testSleepMode;
     long long _testModeUntil;
 }
 
@@ -471,6 +485,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
             _panel = nil;
             [_window.overlayController dismissViewControllerAnimated:NO completion:nil];
         }
+        [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
         [_window.overlayController updateLocked:NO remaining:0 duration:0];
         [_window setHidden:YES];
         UGLog(@"Usage Guard: disable marker present, tweak is inert");
@@ -485,8 +500,14 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 {
     long long now;
     int events;
+    int minuteOfDay;
     BOOL wasScreenOn;
     BOOL wasUnlocked;
+    BOOL wasSleepActive;
+    BOOL sleepActive;
+    BOOL sleepChanged;
+    BOOL sleepGap;
+    BOOL rollback;
 
     if ([self enterInertModeIfNeeded]) {
         /* Inert: no accounting and no UI, but the heartbeat keeps running so
@@ -497,26 +518,57 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 
     wasScreenOn = _screenOn;
     wasUnlocked = _unlocked;
+    wasSleepActive = _sleepActive;
 
     /* Re-query every second so a missed unlock notification cannot leave the
      * overlay hidden — or on the lock screen — for the rest of a break. */
     [self refreshDeviceState];
     [self refreshCallActive];
-    [self rebaseClockIfBecameActive:(wasScreenOn && wasUnlocked)];
 
     now = UGNowSeconds();
+    rollback = _setupComplete && ug_handle_clock_rollback(&_state, now);
+    minuteOfDay = UGLocalMinuteOfDay(now);
     /* Until setup is complete the clock is not ticked and nothing is persisted:
      * a fresh install must not lock anything, and there is no agreement yet on
      * durations to enforce. Device state and the status file stay live. */
-    events = _setupComplete
-        ? ug_tick(&_state, now, _screenOn ? 1 : 0, _unlocked ? 1 : 0)
-        : UGEventNone;
+    sleepActive = _setupComplete && ug_sleep_active(&_state, now, minuteOfDay);
+    sleepChanged = (sleepActive != wasSleepActive);
+    _sleepActive = sleepActive;
+
+    /* The 1 Hz timer may not run at all across the sleep window (device asleep
+     * or locked), so the transition can be invisible here. Detect any sleep
+     * window overlapping the unticked gap and discard that whole gap instead of
+     * crediting idle recovery or elapsing a break over the night. */
+    sleepGap = NO;
+    if (_setupComplete && !sleepActive && _state.lastWall > 0 &&
+        now > _state.lastWall) {
+        sleepGap = ug_sleep_overlaps_gap(&_state, _state.lastWall, now) != 0;
+    }
+    if (sleepGap) ug_sleep_hold(&_state, now);
+
+    /* Sleeping freezes the cycle and the overnight gap must be discarded: no
+     * idle-recovery credit and no break elapse. The tick that ends sleep calls
+     * ug_sleep_hold once so ug_tick resumes from this instant. */
+    if (!sleepActive && !wasSleepActive && !sleepGap) {
+        [self rebaseClockIfBecameActive:(wasScreenOn && wasUnlocked)];
+    }
+
+    events = UGEventNone;
+    if (_setupComplete) {
+        if (sleepActive) {
+            ug_sleep_hold(&_state, now);
+        } else {
+            if (wasSleepActive) ug_sleep_hold(&_state, now);
+            events = ug_tick(&_state, now, _screenOn ? 1 : 0, _unlocked ? 1 : 0);
+        }
+    }
 
     [self syncUI];
     [self pushStateToPanel];
 
     if (_setupComplete) {
-        [self persistIfChanged:(events != UGEventNone ||
+        [self persistIfChanged:(rollback || sleepGap || sleepChanged ||
+                                events != UGEventNone ||
                                 _screenOn != wasScreenOn ||
                                 _unlocked != wasUnlocked)];
     }
@@ -596,6 +648,8 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)syncUI
 {
     long long now;
+    int minuteOfDay;
+    BOOL sleepLocked;
     BOOL locked;
 
     /* A refresh queued before the kill switch must not lock the home button
@@ -606,8 +660,11 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
     }
 
     now = UGNowSeconds();
+    minuteOfDay = UGLocalMinuteOfDay(now);
 
     if (_testModeActive) {
+        BOOL realSleep = _setupComplete && ug_sleep_active(&_state, now, minuteOfDay);
+        BOOL realBreak = ug_is_locked(&_state, now);
         if (!_screenOn || !_unlocked || _callActive) {
             /* A preview must never sit over the lock screen, a dark screen or
              * a call screen: end it as soon as the device stops being usable. */
@@ -615,7 +672,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
         } else if (_panelPresented) {
             /* The panel needs the window; the preview must not fight it. */
             [self endTestOverlay];
-        } else if (!(ug_is_locked(&_state, now) &&
+        } else if (!((realBreak || realSleep) &&
                      _screenOn && _unlocked && !_callActive)) {
             /* Preview in progress: it owns the window and deliberately leaves
              * sUGOverlayLocked alone, so Home and Siri keep working. */
@@ -625,7 +682,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
             [self updateTestOverlayAt:now];
             return;
         } else {
-            /* A real break fell due during the preview: it wins outright. */
+            /* A real break or sleep fell due during the preview: it wins. */
             [self endTestOverlay];
         }
     }
@@ -635,28 +692,39 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
     if (!_setupComplete) {
         sUGOverlayLocked = 0;
         if (_window) {
+            [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
             [_window.overlayController updateLocked:NO remaining:0 duration:0];
             if (!_panelPresented) [_window setHidden:YES];
         }
         return;
     }
 
-    locked = ug_is_locked(&_state, now) &&
-             _screenOn && _unlocked && !_callActive;
+    sleepLocked = ug_sleep_active(&_state, now, minuteOfDay) &&
+                  _screenOn && _unlocked && !_callActive;
+    locked = sleepLocked ? NO : (ug_is_locked(&_state, now) &&
+                                 _screenOn && _unlocked && !_callActive);
 
     /* A call hides the overlay and disarms the Home/Siri hooks for its
-     * duration; they re-arm when the overlay returns. */
-    sUGOverlayLocked = locked ? 1 : 0;
+     * duration; they re-arm when the overlay returns. Sleep arms the same
+     * lock while its overlay is visible. */
+    sUGOverlayLocked = (sleepLocked || locked) ? 1 : 0;
 
     if (!_window) return;
 
-    if (locked) {
+    if (sleepLocked) {
         [_window setHidden:NO];
         _window.windowLevel = UIWindowLevelAlert + 1000.0f;
+        [_window.overlayController updateLocked:NO remaining:0 duration:0];
+        [_window.overlayController updateSleepActive:YES wakeMinute:_state.sleepEndMinute];
+    } else if (locked) {
+        [_window setHidden:NO];
+        _window.windowLevel = UIWindowLevelAlert + 1000.0f;
+        [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
         [_window.overlayController updateLocked:YES
                                      remaining:_state.remaining
                                       duration:(long long)_state.breakMinutes * 60LL];
     } else {
+        [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
         [_window.overlayController updateLocked:NO remaining:0 duration:0];
         if (!_panelPresented) [_window setHidden:YES];
     }
@@ -679,20 +747,52 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 - (void)beginTestOverlay
 {
     long long now;
+    int minuteOfDay;
 
     if (_inert || _panelPresented) return;
     /* Same rule as tick: never start a preview over a lock screen, a dark
      * screen or a call. */
     if (!_screenOn || !_unlocked || _callActive) return;
-    /* A real break is already on screen: the preview has nothing to add and
-     * must not replace the live countdown. */
-    if (ug_is_locked(&_state, UGNowSeconds()) && _screenOn && _unlocked) return;
+    now = UGNowSeconds();
+    minuteOfDay = UGLocalMinuteOfDay(now);
+    /* A real break or sleep is already active: the preview has nothing to add
+     * and must not replace the live screen. */
+    if ((ug_is_locked(&_state, now) ||
+         (_setupComplete && ug_sleep_active(&_state, now, minuteOfDay))) &&
+        _screenOn && _unlocked) return;
 
     [self ensureWindow];
-    now = UGNowSeconds();
     _testModeActive = YES;
+    _testSleepMode = NO;
     _testModeUntil = now + kUGTestOverlaySeconds;
+    [_window.overlayController setSleepTestMode:NO];
+    [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
     [_window.overlayController setTestMode:YES];
+    [_window setHidden:NO];
+    _window.windowLevel = UIWindowLevelAlert + 1000.0f;
+    [self updateTestOverlayAt:now];
+}
+
+- (void)beginTestSleepOverlay
+{
+    long long now;
+    int minuteOfDay;
+
+    if (_inert || _panelPresented) return;
+    if (!_screenOn || !_unlocked || _callActive) return;
+    now = UGNowSeconds();
+    minuteOfDay = UGLocalMinuteOfDay(now);
+    if ((ug_is_locked(&_state, now) ||
+         (_setupComplete && ug_sleep_active(&_state, now, minuteOfDay))) &&
+        _screenOn && _unlocked) return;
+
+    [self ensureWindow];
+    _testModeActive = YES;
+    _testSleepMode = YES;
+    _testModeUntil = now + kUGTestOverlaySeconds;
+    [_window.overlayController setTestMode:NO];
+    [_window.overlayController updateLocked:NO remaining:0 duration:0];
+    [_window.overlayController setSleepTestMode:YES];
     [_window setHidden:NO];
     _window.windowLevel = UIWindowLevelAlert + 1000.0f;
     [self updateTestOverlayAt:now];
@@ -706,9 +806,14 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
         [self endTestOverlay];
         return;
     }
-    [_window.overlayController updateLocked:YES
-                                 remaining:remaining
-                                  duration:kUGTestOverlaySeconds];
+    if (_testSleepMode) {
+        [_window.overlayController updateSleepActive:YES
+                                           wakeMinute:_state.sleepEndMinute];
+    } else {
+        [_window.overlayController updateLocked:YES
+                                     remaining:remaining
+                                      duration:kUGTestOverlaySeconds];
+    }
 }
 
 - (void)endTestOverlay
@@ -716,11 +821,14 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
     if (!_testModeActive) return;
 
     _testModeActive = NO;
+    _testSleepMode = NO;
     _testModeUntil = 0;
     if (!_window) return;
 
     [_window.overlayController setTestMode:NO];
+    [_window.overlayController setSleepTestMode:NO];
     [_window.overlayController updateLocked:NO remaining:0 duration:0];
+    [_window.overlayController updateSleepActive:NO wakeMinute:_state.sleepEndMinute];
     if (!_panelPresented) [_window setHidden:YES];
 }
 
@@ -738,7 +846,11 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 {
     long long now;
     long long overrideRemaining;
+    int minuteOfDay;
     BOOL enabled;
+    BOOL sleepEnabled;
+    BOOL sleepActive;
+    long long sleepUntil;
     BOOL killSwitch;
     BOOL debugLogging;
     NSDictionary *status;
@@ -748,8 +860,13 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
 
     now = UGNowSeconds();
     overrideRemaining = ug_override_remaining(&_state, now);
+    minuteOfDay = UGLocalMinuteOfDay(now);
     enabled = (_setupComplete && _state.enabled) ? YES : NO;
+    sleepEnabled = (_setupComplete && _state.sleepEnabled) ? YES : NO;
     killSwitch = UGKillSwitchEngaged();
+    sleepActive = (_setupComplete && !_inert && !killSwitch &&
+                   ug_sleep_active(&_state, now, minuteOfDay)) ? YES : NO;
+    sleepUntil = sleepActive ? ug_sleep_next_end_epoch(&_state, now, minuteOfDay) : 0;
     debugLogging = UGDebugLoggingEnabled();
 
     /* Deliberately no Remaining and no OverrideRemaining here: both move with
@@ -757,7 +874,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
      * excluded, a write happens when a real field changes or when the 2 s
      * heartbeat is due, and LastTick below is refreshed on that write. */
     signature = [NSString stringWithFormat:
-        @"%lld|%lld|%d|%d|%d|%d|%d|%d|%d|%d|%@",
+        @"%lld|%lld|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%lld|%@",
         _runtimePID,
         _runtimeStartedAt,
         enabled ? 1 : 0,
@@ -768,6 +885,11 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
         _inert ? 1 : 0,
         killSwitch ? 1 : 0,
         debugLogging ? 1 : 0,
+        sleepEnabled ? 1 : 0,
+        sleepActive ? 1 : 0,
+        _state.sleepStartMinute,
+        _state.sleepEndMinute,
+        sleepUntil,
         @UG_VERSION];
 
     if (!forced && _lastStatusWriteWall > 0 &&
@@ -788,6 +910,11 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
         @"UsageMinutes": @(_state.usageMinutes),
         @"BreakMinutes": @(_state.breakMinutes),
         @"OverrideRemaining": @(overrideRemaining),
+        @"SleepEnabled": @(sleepEnabled),
+        @"SleepActive": @(sleepActive),
+        @"SleepStart": @(_state.sleepStartMinute),
+        @"SleepEnd": @(_state.sleepEndMinute),
+        @"SleepUntil": @(sleepUntil),
         @"Inert": @(_inert),
         @"KillSwitch": @(killSwitch),
         @"DebugLogging": @(debugLogging),
@@ -937,6 +1064,7 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
     _state = state;
     if (_setupComplete) [self persistIfChanged:YES];
     [self syncUI];
+    [self pushStateToPanel];
 }
 
 - (void)panelRequestDismiss
@@ -1031,14 +1159,36 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
         [self beginTestOverlay];
         return;
     }
+    if ([name isEqualToString:kUGNotifyTestSleep]) {
+        if ([self enterInertModeIfNeeded]) return;
+        [self beginTestSleepOverlay];
+        return;
+    }
 
     if ([self enterInertModeIfNeeded]) return;
 
     [self refreshDeviceState];
-    [self rebaseClockIfBecameActive:(wasScreenOn && wasUnlocked)];
-    if (!_unlocked && _panelPresented) [self dismissPanel];
-    if (_setupComplete) {
-        [self persistIfChanged:(_screenOn != wasScreenOn || _unlocked != wasUnlocked)];
+    {
+        long long now = UGNowSeconds();
+        BOOL rollback = _setupComplete && ug_handle_clock_rollback(&_state, now);
+        int minuteOfDay = UGLocalMinuteOfDay(now);
+        BOOL sleeping = _setupComplete && ug_sleep_active(&_state, now, minuteOfDay);
+        BOOL sleepGap = NO;
+
+        if (_setupComplete && !sleeping && _state.lastWall > 0 &&
+            now > _state.lastWall) {
+            sleepGap = ug_sleep_overlaps_gap(&_state, _state.lastWall, now) != 0;
+        }
+        if (sleepGap) ug_sleep_hold(&_state, now);
+        if (!sleeping && !_sleepActive && !sleepGap) {
+            [self rebaseClockIfBecameActive:(wasScreenOn && wasUnlocked)];
+        }
+        if (!_unlocked && _panelPresented) [self dismissPanel];
+        if (_setupComplete) {
+            [self persistIfChanged:(rollback || sleepGap ||
+                                    _screenOn != wasScreenOn ||
+                                    _unlocked != wasUnlocked)];
+        }
     }
     [self syncUI];
 }
@@ -1064,7 +1214,8 @@ static void UGDarwinNotificationCallback(CFNotificationCenterRef center,
                        kUGNotificationLockComplete,
                        kUGNotificationLockState,
                        kUGNotifySettingsChanged,
-                       kUGNotifyTestOverlay];
+                       kUGNotifyTestOverlay,
+                       kUGNotifyTestSleep];
 
     for (NSString *name in names) {
         CFNotificationCenterAddObserver(center,

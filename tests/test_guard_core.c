@@ -3,12 +3,41 @@
  * Plain C, no framework: every check returns a failure line on violation.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "UGGuardCore.h"
 
 static int failures = 0;
+
+static void set_timezone(const char *tz)
+{
+    setenv("TZ", tz, 1);
+    tzset();
+}
+
+/* Local wall-clock epoch under the timezone currently selected by set_timezone. */
+static long long local_epoch(int year, int month, int day, int hour, int minute)
+{
+    struct tm tmValue;
+    time_t result;
+
+    memset(&tmValue, 0, sizeof tmValue);
+    tmValue.tm_year = year - 1900;
+    tmValue.tm_mon = month - 1;
+    tmValue.tm_mday = day;
+    tmValue.tm_hour = hour;
+    tmValue.tm_min = minute;
+    tmValue.tm_sec = 0;
+    tmValue.tm_isdst = -1;
+    result = mktime(&tmValue);
+    return (long long)result;
+}
 
 #define CHECK(condition)                                                        \
     do {                                                                        \
@@ -1061,8 +1090,929 @@ static void test_recover_factor_parse_format(void)
     }
 }
 
+static void test_hhmm_format_parse(void)
+{
+    char buffer[16];
+    char small[6];
+    int minute;
+
+    CHECK(ug_format_hhmm(0, buffer, sizeof buffer) == 5);
+    CHECK(strcmp(buffer, "00:00") == 0);
+    CHECK(ug_format_hhmm(420, buffer, sizeof buffer) == 5);
+    CHECK(strcmp(buffer, "07:00") == 0);
+    CHECK(ug_format_hhmm(1260, buffer, sizeof buffer) == 5);
+    CHECK(strcmp(buffer, "21:00") == 0);
+    CHECK(ug_format_hhmm(1439, buffer, sizeof buffer) == 5);
+    CHECK(strcmp(buffer, "23:59") == 0);
+    CHECK(ug_format_hhmm(-1, buffer, sizeof buffer) == 0);
+    CHECK(buffer[0] == '\0');
+    CHECK(ug_format_hhmm(1440, buffer, sizeof buffer) == 0);
+    CHECK(buffer[0] == '\0');
+    CHECK(ug_format_hhmm(1260, small, 5) == 0);
+    CHECK(ug_format_hhmm(1260, small, 6) == 5);
+    CHECK(strcmp(small, "21:00") == 0);
+    CHECK(ug_format_hhmm(1260, buffer, 0) == 0);
+    CHECK(ug_format_hhmm(1260, NULL, sizeof buffer) == 0);
+
+    minute = -1;
+    CHECK(ug_parse_hhmm("00:00", &minute) == 1);
+    CHECK(minute == 0);
+    CHECK(ug_parse_hhmm("07:00", &minute) == 1);
+    CHECK(minute == 420);
+    CHECK(ug_parse_hhmm("21:00", &minute) == 1);
+    CHECK(minute == 1260);
+    CHECK(ug_parse_hhmm("23:59", &minute) == 1);
+    CHECK(minute == 1439);
+
+    {
+        static const char *const invalid[] = {
+            "24:00", "23:60", "7:00", "007:00", "12:3", "12:345", "",
+            "12:0a", "ab:cd", "12-00", " 12:00", "12:00 ", "-1:00"
+        };
+        size_t index;
+
+        for (index = 0; index < sizeof(invalid) / sizeof(invalid[0]); index++) {
+            minute = 1234;
+            CHECK(ug_parse_hhmm(invalid[index], &minute) == 0);
+            CHECK(minute == 1234);
+        }
+    }
+    minute = 1234;
+    CHECK(ug_parse_hhmm(NULL, &minute) == 0);
+    CHECK(minute == 1234);
+    CHECK(ug_parse_hhmm("12:00", NULL) == 0);
+}
+
+static void test_sleep_defaults_and_setters(void)
+{
+    UGState state;
+    long long now = 11000000;
+
+    ug_state_defaults(&state, now);
+    CHECK(state.sleepEnabled == 0);
+    CHECK(state.sleepStartMinute == UG_SLEEP_DEFAULT_START_MINUTE);
+    CHECK(state.sleepStartMinute == 1260);
+    CHECK(state.sleepEndMinute == UG_SLEEP_DEFAULT_END_MINUTE);
+    CHECK(state.sleepEndMinute == 420);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+
+    ug_set_sleep_enabled(&state, 5);
+    CHECK(state.sleepEnabled == 1);
+    /* Normalization matches ug_set_enabled: any non-zero value means 1. */
+    ug_set_sleep_enabled(&state, -3);
+    CHECK(state.sleepEnabled == 1);
+    ug_set_sleep_enabled(&state, 0);
+    CHECK(state.sleepEnabled == 0);
+    ug_set_sleep_enabled(&state, 1);
+    CHECK(state.sleepEnabled == 1);
+
+    ug_set_sleep_start_minute(&state, -1);
+    CHECK(state.sleepStartMinute == 0);
+    ug_set_sleep_start_minute(&state, 1500);
+    CHECK(state.sleepStartMinute == 1439);
+    ug_set_sleep_start_minute(&state, 780);
+    CHECK(state.sleepStartMinute == 780);
+
+    ug_set_sleep_end_minute(&state, -100);
+    CHECK(state.sleepEndMinute == 0);
+    ug_set_sleep_end_minute(&state, 2000);
+    CHECK(state.sleepEndMinute == 1439);
+    ug_set_sleep_end_minute(&state, 900);
+    CHECK(state.sleepEndMinute == 900);
+
+    /* start == end never gives an active window. */
+    ug_set_sleep_start_minute(&state, 600);
+    ug_set_sleep_end_minute(&state, 600);
+    CHECK(ug_sleep_window_active(&state, 600) == 0);
+    CHECK(ug_sleep_active(&state, now, 600) == 0);
+    CHECK(ug_sleep_active(&state, now, 0) == 0);
+}
+
+static void test_sleep_window(void)
+{
+    UGState state;
+
+    ug_state_defaults(&state, 0);
+    state.sleepStartMinute = 1260; /* 21:00 */
+    state.sleepEndMinute = 420;    /* 07:00 */
+
+    CHECK(ug_sleep_window_active(&state, 1259) == 0); /* 20:59 */
+    CHECK(ug_sleep_window_active(&state, 1260) == 1); /* 21:00 */
+    CHECK(ug_sleep_window_active(&state, 1439) == 1); /* 23:59 */
+    CHECK(ug_sleep_window_active(&state, 0) == 1);    /* 00:00 */
+    CHECK(ug_sleep_window_active(&state, 419) == 1);  /* 06:59 */
+    CHECK(ug_sleep_window_active(&state, 420) == 0);  /* 07:00 */
+    CHECK(ug_sleep_window_active(&state, -1) == 0);
+    CHECK(ug_sleep_window_active(&state, 1440) == 0);
+    CHECK(ug_sleep_window_active(NULL, 1260) == 0);
+
+    state.sleepStartMinute = 780;  /* 13:00 */
+    state.sleepEndMinute = 900;    /* 15:00 */
+    CHECK(ug_sleep_window_active(&state, 779) == 0);
+    CHECK(ug_sleep_window_active(&state, 780) == 1);
+    CHECK(ug_sleep_window_active(&state, 899) == 1);
+    CHECK(ug_sleep_window_active(&state, 900) == 0);
+}
+
+static void test_sleep_active_gating(void)
+{
+    UGState state;
+    long long now = 1200000000;
+
+    ug_state_defaults(&state, now);
+    state.sleepStartMinute = 1260;
+    state.sleepEndMinute = 420;
+
+    /* Schedule disabled. */
+    CHECK(ug_sleep_active(&state, now, 1260) == 0);
+    state.sleepEnabled = 1;
+    CHECK(ug_sleep_active(&state, now, 1260) == 1);
+    CHECK(ug_sleep_active(&state, now, 720) == 0);
+
+    /* Master switch off. */
+    state.enabled = 0;
+    CHECK(ug_sleep_active(&state, now, 1260) == 0);
+    state.enabled = 1;
+
+    /* Override in the future hides the window; expiry restores it. */
+    state.sleepOverrideUntil = now + 100;
+    CHECK(ug_sleep_active(&state, now, 1260) == 0);
+    CHECK(ug_sleep_active(&state, now + 99, 1260) == 0);
+    CHECK(ug_sleep_active(&state, now + 100, 1260) == 1);
+    state.sleepOverrideUntil = now - 1;
+    CHECK(ug_sleep_active(&state, now, 1260) == 1);
+
+    /* Force wins even outside the window and expires at its deadline. */
+    state.sleepOverrideUntil = now + 1000;
+    state.sleepForceUntil = now + 100;
+    CHECK(ug_sleep_active(&state, now, 720) == 1);
+    CHECK(ug_sleep_active(&state, now + 99, 720) == 1);
+    CHECK(ug_sleep_active(&state, now + 100, 720) == 0);
+    CHECK(ug_sleep_active(&state, now + 100, 1260) == 0);
+    state.sleepOverrideUntil = 0;
+    CHECK(ug_sleep_active(&state, now + 100, 1260) == 1);
+
+    /* Force still requires both switches. */
+    state.sleepForceUntil = now + 100;
+    state.sleepEnabled = 0;
+    CHECK(ug_sleep_active(&state, now, 720) == 0);
+    state.sleepEnabled = 1;
+    state.enabled = 0;
+    CHECK(ug_sleep_active(&state, now, 720) == 0);
+    state.enabled = 1;
+    CHECK(ug_sleep_active(&state, now, 720) == 1);
+    CHECK(ug_sleep_active(NULL, now, 720) == 0);
+}
+
+static void test_sleep_dismiss(void)
+{
+    UGState state;
+    long long now = 1700000000; /* 2023-11-14 22:13:20 UTC */
+    long long expected;
+
+    /* No-op when sleep is not active. */
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    ug_sleep_dismiss(&state, now, 720);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+
+    ug_set_sleep_enabled(&state, 0);
+    ug_sleep_dismiss(&state, now, 1260);
+    CHECK(state.sleepOverrideUntil == 0);
+
+    /* Wrap window: dismiss at 21:00 suppresses sleep until 07:00. */
+    ug_set_sleep_enabled(&state, 1);
+    state.sleepStartMinute = 1260;
+    state.sleepEndMinute = 420;
+    expected = local_epoch(2023, 11, 15, 7, 0);
+    CHECK(ug_sleep_next_end_epoch(&state, now, 1260) == expected);
+    CHECK(ug_sleep_active(&state, now, 1260) == 1);
+
+    ug_sleep_dismiss(&state, now, 1260);
+    CHECK(state.sleepOverrideUntil == expected);
+    CHECK(state.sleepForceUntil == 0);
+    CHECK(ug_sleep_active(&state, now, 1260) == 0);
+    CHECK(ug_sleep_active(&state, expected - 1, 1260) == 0);
+    CHECK(ug_sleep_active(&state, expected, 420) == 0);
+    /* The next night is enforced again. */
+    CHECK(ug_sleep_active(&state, expected + 14 * 3600, 1260) == 1);
+
+    /* Same-day window: 13:00-15:00. */
+    {
+        UGState day;
+        long long dayNow = 1700100000; /* 2023-11-16 02:00:00 UTC */
+        long long dayEnd = local_epoch(2023, 11, 16, 15, 0);
+
+        ug_state_defaults(&day, dayNow);
+        day.sleepEnabled = 1;
+        day.sleepStartMinute = 780;
+        day.sleepEndMinute = 900;
+        CHECK(ug_sleep_active(&day, dayNow, 780) == 1);
+        ug_sleep_dismiss(&day, dayNow, 780);
+        CHECK(day.sleepOverrideUntil == dayEnd);
+        CHECK(day.sleepForceUntil == 0);
+        CHECK(ug_sleep_active(&day, dayNow, 780) == 0);
+        CHECK(ug_sleep_active(&day, dayNow, 899) == 0);
+        CHECK(ug_sleep_active(&day, dayEnd, 780) == 1);
+        CHECK(ug_sleep_active(&day, dayEnd + 24 * 3600, 780) == 1);
+    }
+
+    /* Force active outside the window: dismiss clears it and suppresses the
+     * next wake boundary computed from the current minute of day. */
+    {
+        UGState forced;
+        long long forcedNow = 1700200000; /* 2023-11-17 05:46:40 UTC */
+
+        ug_state_defaults(&forced, forcedNow);
+        forced.sleepEnabled = 1;
+        forced.sleepForceUntil = forcedNow + 100;
+        CHECK(ug_sleep_active(&forced, forcedNow, 720) == 1);
+        ug_sleep_dismiss(&forced, forcedNow, 720);
+        CHECK(forced.sleepForceUntil == 0);
+        CHECK(forced.sleepOverrideUntil == local_epoch(2023, 11, 17, 7, 0));
+        CHECK(ug_sleep_active(&forced, forcedNow, 720) == 0);
+    }
+
+    /* End minute equal to the current minute means the next day's boundary. */
+    {
+        UGState edge;
+        ug_state_defaults(&edge, now);
+        edge.sleepStartMinute = 420;
+        edge.sleepEndMinute = 420;
+        CHECK(ug_sleep_next_end_epoch(&edge, now, 420) ==
+              local_epoch(2023, 11, 15, 7, 0));
+    }
+}
+
+static void test_sleep_force(void)
+{
+    UGState state;
+    long long now = 1701000000; /* 2023-11-26 12:00:00 UTC */
+    long long expectedWake;
+
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    state.sleepStartMinute = 1260;
+    state.sleepEndMinute = 420;
+
+    /* Forced during the day (12:00): active until the next 07:00. */
+    expectedWake = local_epoch(2023, 11, 27, 7, 0);
+    state.sleepOverrideUntil = now + 5000;
+    CHECK(ug_sleep_active(&state, now, 720) == 0);
+    ug_sleep_force(&state, now, 720);
+    CHECK(state.sleepForceUntil == expectedWake);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(ug_sleep_active(&state, now, 720) == 1);
+    CHECK(ug_sleep_active(&state, expectedWake - 1, 720) == 1);
+    CHECK(ug_sleep_active(&state, expectedWake, 720) == 0);
+
+    /* Forced inside the window: active until that window's wake boundary. */
+    now = 1701100000; /* 2023-11-27 15:46:40 UTC */
+    expectedWake = local_epoch(2023, 11, 28, 7, 0);
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    ug_sleep_force(&state, now, 1260);
+    CHECK(state.sleepForceUntil == expectedWake);
+    CHECK(ug_sleep_active(&state, now, 1260) == 1);
+    CHECK(ug_sleep_active(&state, expectedWake - 1, 420) == 1);
+    CHECK(ug_sleep_active(&state, expectedWake, 420) == 0);
+}
+
+static void test_sleep_hold(void)
+{
+    UGState state;
+    long long now = 1702000000;
+    long long heldAt = now + 3600;
+
+    /* Usage phase: only lastWall moves, the gap is discarded. */
+    ug_state_defaults(&state, now);
+    advance(&state, &now, 100, 1, 1);
+    CHECK(state.phase == UGPhaseUsage);
+    CHECK(state.remaining == 20 * 60 - 100);
+    state.idleTenths = 13;
+    state.overrideUntil = heldAt + 9000;
+
+    ug_sleep_hold(&state, heldAt);
+    CHECK(state.lastWall == heldAt);
+    CHECK(state.remaining == 20 * 60 - 100);
+    CHECK(state.idleTenths == 13);
+    CHECK(state.overrideUntil == heldAt + 9000);
+    CHECK(state.phase == UGPhaseUsage);
+    CHECK(state.usageMinutes == 20);
+    CHECK(state.breakMinutes == 30);
+
+    state.overrideUntil = 0;
+    now = heldAt + 1;
+    CHECK(ug_tick(&state, now, 1, 1) == UGEventNone);
+    CHECK(state.remaining == 20 * 60 - 100 - 1);
+
+    /* Break phase: remaining is frozen and the overnight gap is discarded. */
+    ug_state_defaults(&state, now);
+    ug_start_break(&state, now);
+    state.remaining = 1500;
+    state.idleTenths = 21;
+    state.overrideUntil = now + 4000;
+    heldAt = now + 3600;
+
+    ug_sleep_hold(&state, heldAt);
+    CHECK(state.lastWall == heldAt);
+    CHECK(state.phase == UGPhaseBreak);
+    CHECK(state.remaining == 1500);
+    CHECK(state.idleTenths == 21);
+    CHECK(state.overrideUntil == now + 4000);
+    CHECK(state.usageMinutes == 20);
+    CHECK(state.breakMinutes == 30);
+
+    state.overrideUntil = 0;
+    now = heldAt + 1;
+    CHECK(ug_tick(&state, now, 1, 1) == UGEventNone);
+    CHECK(state.remaining == 1499);
+}
+
+static void test_sleep_serialization(void)
+{
+    UGState state;
+    UGState restored;
+    char buffer[UG_STATE_BUFFER_SIZE];
+    char exact[UG_STATE_BUFFER_SIZE];
+    size_t length;
+    long long now = 1703000000;
+
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    state.sleepStartMinute = 780;
+    state.sleepEndMinute = 900;
+    state.sleepOverrideUntil = 1703003600;
+    state.sleepForceUntil = 1703007200;
+
+    length = ug_serialize(&state, buffer, sizeof buffer);
+    CHECK(length > 0);
+    CHECK(length < UG_STATE_BUFFER_SIZE);
+    CHECK(strlen(buffer) == length);
+    CHECK(strstr(buffer,
+                 "SleepEnabled=1;SleepStart=780;SleepEnd=900;") != NULL);
+    CHECK(strstr(buffer, "SleepOverrideUntil=1703003600;") != NULL);
+    CHECK(strstr(buffer, "SleepForceUntil=1703007200;") != NULL);
+
+    ug_state_defaults(&restored, now);
+    CHECK(ug_deserialize(&restored, buffer, now) == 1);
+    CHECK(restored.sleepEnabled == 1);
+    CHECK(restored.sleepStartMinute == 780);
+    CHECK(restored.sleepEndMinute == 900);
+    CHECK(restored.sleepOverrideUntil == 1703003600);
+    CHECK(restored.sleepForceUntil == 1703007200);
+
+    /* Legacy State string without sleep keys keeps the caller's defaults. */
+    ug_state_defaults(&restored, now);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;enabled=1;phase=0;usage=20;brk=30;rem=1100;"
+                         "last=1703000000;ovr=0;rec=20;idle=0;",
+                         now) == 1);
+    CHECK(restored.sleepEnabled == 0);
+    CHECK(restored.sleepStartMinute == UG_SLEEP_DEFAULT_START_MINUTE);
+    CHECK(restored.sleepEndMinute == UG_SLEEP_DEFAULT_END_MINUTE);
+    CHECK(restored.sleepOverrideUntil == 0);
+    CHECK(restored.sleepForceUntil == 0);
+
+    /* Missing sleep keys keep values already present in *state. */
+    ug_state_defaults(&restored, now);
+    restored.sleepEnabled = 1;
+    restored.sleepStartMinute = 600;
+    restored.sleepEndMinute = 700;
+    restored.sleepOverrideUntil = 111;
+    restored.sleepForceUntil = 222;
+    CHECK(ug_deserialize(&restored,
+                         "v=1;enabled=1;phase=0;usage=20;brk=30;rem=1100;"
+                         "last=1703000000;ovr=0;rec=20;idle=0;",
+                         now) == 1);
+    CHECK(restored.sleepEnabled == 1);
+    CHECK(restored.sleepStartMinute == 600);
+    CHECK(restored.sleepEndMinute == 700);
+    CHECK(restored.sleepOverrideUntil == 111);
+    CHECK(restored.sleepForceUntil == 222);
+
+    /* Boundary values parse. */
+    ug_state_defaults(&restored, now);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;SleepEnabled=1;SleepStart=0;SleepEnd=1439;"
+                         "SleepOverrideUntil=0;SleepForceUntil=0;",
+                         now) == 1);
+    CHECK(restored.sleepEnabled == 1);
+    CHECK(restored.sleepStartMinute == 0);
+    CHECK(restored.sleepEndMinute == 1439);
+    CHECK(restored.sleepOverrideUntil == 0);
+    CHECK(restored.sleepForceUntil == 0);
+
+    /* Malformed / out-of-range sleep values are rejected without mutation. */
+    {
+        static const char *const invalid[] = {
+            "v=1;SleepEnabled=2;",
+            "v=1;SleepEnabled=-1;",
+            "v=1;SleepEnabled=yes;",
+            "v=1;SleepStart=-1;",
+            "v=1;SleepStart=1440;",
+            "v=1;SleepStart=12:00;",
+            "v=1;SleepEnd=-5;",
+            "v=1;SleepEnd=1440;",
+            "v=1;SleepOverrideUntil=-1;",
+            "v=1;SleepForceUntil=-5;"
+        };
+        size_t index;
+
+        for (index = 0; index < sizeof(invalid) / sizeof(invalid[0]); index++) {
+            ug_state_defaults(&restored, now);
+            restored.sleepEnabled = 1;
+            restored.sleepStartMinute = 600;
+            restored.sleepEndMinute = 700;
+            restored.sleepOverrideUntil = 111;
+            restored.sleepForceUntil = 222;
+            CHECK(ug_deserialize(&restored, invalid[index], now) == 0);
+            CHECK(restored.sleepEnabled == 1);
+            CHECK(restored.sleepStartMinute == 600);
+            CHECK(restored.sleepEndMinute == 700);
+            CHECK(restored.sleepOverrideUntil == 111);
+            CHECK(restored.sleepForceUntil == 222);
+        }
+    }
+
+    /* Worst-case values still fit UG_STATE_BUFFER_SIZE. */
+    {
+        UGState big;
+        size_t bigLength;
+
+        ug_state_defaults(&big, now);
+        big.enabled = 1;
+        big.phase = UGPhaseBreak;
+        big.usageMinutes = UG_MAX_MINUTES;
+        big.breakMinutes = UG_MAX_MINUTES;
+        big.remaining = 9223372036854775807LL;
+        big.lastWall = 9223372036854775807LL;
+        big.overrideUntil = 9223372036854775807LL;
+        big.recoverTenths = UG_RECOVER_MAX_TENTHS;
+        big.idleTenths = 9223372036854775807LL;
+        big.sleepEnabled = 1;
+        big.sleepStartMinute = 1439;
+        big.sleepEndMinute = 1439;
+        big.sleepOverrideUntil = 9223372036854775807LL;
+        big.sleepForceUntil = 9223372036854775807LL;
+
+        bigLength = ug_serialize(&big, buffer, sizeof buffer);
+        CHECK(bigLength > 0);
+        CHECK(bigLength < UG_STATE_BUFFER_SIZE);
+        CHECK(strlen(buffer) == bigLength);
+        CHECK(ug_serialize(&big, exact, bigLength + 1) == bigLength);
+        CHECK(ug_serialize(&big, exact, bigLength) == 0);
+        CHECK(exact[0] == '\0');
+    }
+}
+
+static void test_sleep_prune(void)
+{
+    UGState state;
+    long long now = 1704000000;
+
+    ug_state_defaults(&state, now);
+    state.sleepOverrideUntil = now + 100;
+    state.sleepForceUntil = now + 200;
+
+    /* Neither deadline is cleared one second before expiry. */
+    ug_sleep_prune(&state, now + 99);
+    CHECK(state.sleepOverrideUntil == now + 100);
+    CHECK(state.sleepForceUntil == now + 200);
+
+    /* Deadlines expire at exactly their timestamp. */
+    ug_sleep_prune(&state, now + 100);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == now + 200);
+
+    ug_sleep_prune(&state, now + 200);
+    CHECK(state.sleepForceUntil == 0);
+
+    /* Expired force alone is cleared; zero deadlines stay zero. */
+    state.sleepOverrideUntil = 0;
+    state.sleepForceUntil = now - 1;
+    ug_sleep_prune(&state, now);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+}
+
+static void test_sleep_tick_prunes_expired_deadlines(void)
+{
+    UGState state;
+    long long now = 1705000000;
+
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    state.sleepOverrideUntil = now - 10;
+    state.sleepForceUntil = now - 5;
+
+    /* A tick clears expired sleep deadlines. */
+    CHECK(ug_tick(&state, now, 1, 1) == UGEventNone);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+
+    /* Future deadlines survive ticks until they expire. */
+    state.sleepOverrideUntil = now + 100;
+    state.sleepForceUntil = now + 200;
+    CHECK(ug_tick(&state, now + 1, 1, 1) == UGEventNone);
+    CHECK(state.sleepOverrideUntil == now + 100);
+    CHECK(state.sleepForceUntil == now + 200);
+
+    CHECK(ug_tick(&state, now + 100, 1, 1) == UGEventNone);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == now + 200);
+
+    CHECK(ug_tick(&state, now + 200, 1, 1) == UGEventNone);
+    CHECK(state.sleepForceUntil == 0);
+}
+
+static void test_sleep_deserialize_bounds(void)
+{
+    UGState state;
+    UGState restored;
+    char buffer[UG_STATE_BUFFER_SIZE];
+    long long savedWall = 1706000000;
+    long long loadNow = 1705000000; /* clock wound back before the load */
+    long long horizon = 2LL * UG_MINUTES_PER_DAY * 60LL;
+
+    /* In-range sleep deadlines still round-trip unchanged. */
+    ug_state_defaults(&state, savedWall);
+    state.sleepEnabled = 1;
+    state.sleepStartMinute = 780;
+    state.sleepEndMinute = 900;
+    state.sleepOverrideUntil = savedWall + 1800;
+    state.sleepForceUntil = savedWall + 3600;
+    CHECK(ug_serialize(&state, buffer, sizeof buffer) > 0);
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored, buffer, loadNow) == 1);
+    CHECK(restored.lastWall == savedWall);
+    CHECK(restored.sleepOverrideUntil == savedWall + 1800);
+    CHECK(restored.sleepForceUntil == savedWall + 3600);
+
+    /* Oversized deadlines are clamped against lastWall, not `now`, and the
+     * clamp is independent of key order. */
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;"
+                         "SleepOverrideUntil=999999999999;"
+                         "SleepForceUntil=999999999999;"
+                         "last=1706000000;",
+                         loadNow) == 1);
+    CHECK(restored.lastWall == savedWall);
+    CHECK(restored.sleepOverrideUntil == savedWall + horizon);
+    CHECK(restored.sleepForceUntil == savedWall + horizon);
+
+    /* The boundary itself is allowed; one second past it is clamped. */
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;last=1706000000;"
+                         "SleepOverrideUntil=1706172800;"
+                         "SleepForceUntil=1706172801;",
+                         loadNow) == 1);
+    CHECK(restored.sleepOverrideUntil == savedWall + horizon);
+    CHECK(restored.sleepForceUntil == savedWall + horizon);
+}
+
+static void test_sleep_overlaps_gap(void)
+{
+    UGState state;
+    long long from;
+    long long to;
+    long long wake;
+
+    ug_state_defaults(&state, 0);
+    state.sleepEnabled = 1;
+    state.sleepStartMinute = 1260; /* 21:00 */
+    state.sleepEndMinute = 420;    /* 07:00 */
+
+    /* Wrap-midnight window that started the previous evening (regression). */
+    from = local_epoch(2026, 3, 10, 2, 0);
+    to = local_epoch(2026, 3, 10, 8, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 1);
+
+    from = local_epoch(2026, 3, 10, 20, 0);
+    to = local_epoch(2026, 3, 10, 20, 59);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+
+    from = local_epoch(2026, 3, 10, 21, 0);
+    to = local_epoch(2026, 3, 10, 23, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 1);
+
+    from = local_epoch(2026, 3, 10, 7, 0);
+    to = local_epoch(2026, 3, 10, 8, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+
+    /* A dismiss suppresses the window until its wake boundary. */
+    wake = local_epoch(2026, 3, 11, 7, 0);
+    state.sleepOverrideUntil = wake;
+    from = local_epoch(2026, 3, 10, 22, 0);
+    to = local_epoch(2026, 3, 11, 6, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    from = local_epoch(2026, 3, 11, 22, 0);
+    to = local_epoch(2026, 3, 12, 6, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 1);
+    /* Suppression ending exactly at the window end still covers that window. */
+    from = local_epoch(2026, 3, 10, 21, 0);
+    to = local_epoch(2026, 3, 11, 7, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    state.sleepOverrideUntil = 0;
+
+    /* Forced sleep covers a gap outside the schedule. */
+    from = local_epoch(2026, 3, 10, 12, 0);
+    to = local_epoch(2026, 3, 10, 13, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    state.sleepForceUntil = from + 60;
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 1);
+    state.sleepForceUntil = from;
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+
+    /* Empty schedule and disabled switches never cover a gap. */
+    state.sleepStartMinute = 600;
+    state.sleepEndMinute = 600;
+    from = local_epoch(2026, 3, 10, 21, 0);
+    to = local_epoch(2026, 3, 11, 7, 0);
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    state.sleepStartMinute = 1260;
+    state.sleepEndMinute = 420;
+    state.sleepEnabled = 0;
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    state.sleepEnabled = 1;
+    state.enabled = 0;
+    CHECK(ug_sleep_overlaps_gap(&state, from, to) == 0);
+    state.enabled = 1;
+    CHECK(ug_sleep_overlaps_gap(&state, to, from) == 0);
+}
+
+static void test_sleep_deserialize_deadline_resurrection(void)
+{
+    UGState restored;
+    long long savedWall = 1706000000;
+    long long loadNow = 1705000000; /* clock wound back before the load */
+    long long horizon = 2LL * UG_MINUTES_PER_DAY * 60LL;
+
+    /* Deadlines at or behind lastWall are stale even on a rolled-back load. */
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;last=1706000000;"
+                         "SleepOverrideUntil=1706000000;"
+                         "SleepForceUntil=1705999999;",
+                         loadNow) == 1);
+    CHECK(restored.lastWall == savedWall);
+    CHECK(restored.sleepOverrideUntil == 0);
+    CHECK(restored.sleepForceUntil == 0);
+
+    /* Future deadlines relative to lastWall survive. */
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;last=1706000000;"
+                         "SleepOverrideUntil=1706000100;"
+                         "SleepForceUntil=1706000200;",
+                         loadNow) == 1);
+    CHECK(restored.sleepOverrideUntil == savedWall + 100);
+    CHECK(restored.sleepForceUntil == savedWall + 200);
+
+    /* Future deadlines beyond the two-day horizon are clamped to it. */
+    ug_state_defaults(&restored, loadNow);
+    CHECK(ug_deserialize(&restored,
+                         "v=1;last=1706000000;"
+                         "SleepOverrideUntil=999999999999;"
+                         "SleepForceUntil=999999999999;",
+                         loadNow) == 1);
+    CHECK(restored.sleepOverrideUntil == savedWall + horizon);
+    CHECK(restored.sleepForceUntil == savedWall + horizon);
+}
+
+static void test_sleep_deadlines_clock_step_back(void)
+{
+    UGState state;
+    long long now = 1700000000;
+    long long back = now - 1000;
+
+    /* Deadlines ahead of the old lastWall keep their remaining time. */
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    state.sleepOverrideUntil = now + 500;
+    state.sleepForceUntil = now + 900;
+    CHECK(ug_tick(&state, back, 1, 1) == UGEventNone);
+    CHECK(state.lastWall == back);
+    CHECK(state.sleepOverrideUntil == back + 500);
+    CHECK(state.sleepForceUntil == back + 900);
+
+    /* Deadlines at or behind the old lastWall are stale and clear. */
+    ug_state_defaults(&state, now);
+    state.sleepEnabled = 1;
+    state.sleepOverrideUntil = now;    /* == lastWall, still > back */
+    state.sleepForceUntil = now - 100; /* < lastWall, still > back */
+    CHECK(ug_tick(&state, back, 1, 1) == UGEventNone);
+    CHECK(state.lastWall == back);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+}
+
+static void test_sleep_next_end_epoch_dst(void)
+{
+    UGState state;
+    long long now;
+    long long expected;
+
+    if (access("/usr/share/zoneinfo/Europe/Bucharest", R_OK) != 0) return;
+
+    set_timezone("Europe/Bucharest");
+    ug_state_defaults(&state, 0);
+    state.sleepEnabled = 1;
+    state.sleepStartMinute = 1260;
+    state.sleepEndMinute = 420;
+
+    /* Fall-back night: 22:00 EEST -> 07:00 EET. */
+    now = local_epoch(2026, 10, 24, 22, 0);
+    expected = local_epoch(2026, 10, 25, 7, 0);
+    CHECK(ug_sleep_next_end_epoch(&state, now, 22 * 60) == expected);
+    ug_sleep_dismiss(&state, now, 22 * 60);
+    CHECK(state.sleepOverrideUntil == expected);
+
+    /* Spring-forward night: 22:00 EET -> 07:00 EEST. */
+    now = local_epoch(2026, 3, 28, 22, 0);
+    expected = local_epoch(2026, 3, 29, 7, 0);
+    state.sleepOverrideUntil = 0;
+    CHECK(ug_sleep_next_end_epoch(&state, now, 22 * 60) == expected);
+    ug_sleep_dismiss(&state, now, 22 * 60);
+    CHECK(state.sleepOverrideUntil == expected);
+
+    set_timezone("UTC");
+}
+
+static void test_handle_clock_rollback_noop(void)
+{
+    UGState state;
+    UGState before;
+    long long now = 1700000000;
+
+    ug_state_defaults(&state, now);
+    state.overrideUntil = now + 900;
+    state.sleepOverrideUntil = now + 1800;
+    state.sleepForceUntil = now + 3600;
+    before = state;
+
+    CHECK(ug_handle_clock_rollback(&state, now) == 0);
+    CHECK(memcmp(&state, &before, sizeof state) == 0);
+
+    CHECK(ug_handle_clock_rollback(&state, now + 1) == 0);
+    CHECK(memcmp(&state, &before, sizeof state) == 0);
+
+    CHECK(ug_handle_clock_rollback(NULL, now) == 0);
+}
+
+static void test_handle_clock_rollback_rebases(void)
+{
+    UGState state;
+    long long now = 1700000000;
+    long long back = now - 5000;
+
+    ug_state_defaults(&state, now);
+    state.overrideUntil = now + 900;
+    state.sleepOverrideUntil = now + 1800;
+    state.sleepForceUntil = now + 3600;
+
+    CHECK(ug_handle_clock_rollback(&state, back) == 1);
+    CHECK(state.lastWall == back);
+    CHECK(state.overrideUntil == back + 900);
+    CHECK(state.sleepOverrideUntil == back + 1800);
+    CHECK(state.sleepForceUntil == back + 3600);
+
+    /* Repeating with the same clock is a no-op: nothing shifts twice. */
+    CHECK(ug_handle_clock_rollback(&state, back) == 0);
+    CHECK(state.lastWall == back);
+    CHECK(state.overrideUntil == back + 900);
+    CHECK(state.sleepOverrideUntil == back + 1800);
+    CHECK(state.sleepForceUntil == back + 3600);
+
+    /* Deadlines at or behind the old lastWall are stale and clear. */
+    ug_state_defaults(&state, now);
+    state.overrideUntil = now;
+    state.sleepOverrideUntil = now;
+    state.sleepForceUntil = now - 100;
+    CHECK(ug_handle_clock_rollback(&state, back) == 1);
+    CHECK(state.lastWall == back);
+    CHECK(state.overrideUntil == 0);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+}
+
+static void test_startup_clock_rollback_2026(void)
+{
+    UGState state;
+    long long saved = local_epoch(2030, 6, 1, 12, 0);
+    long long now = local_epoch(2026, 6, 1, 12, 0);
+    long long back = now - 365LL * 24 * 60 * 60;
+
+    /* Usage phase: live deadlines and pause rebase to the new clock. */
+    ug_state_defaults(&state, saved);
+    state.remaining = 20 * 60 - 100;
+    state.overrideUntil = saved + 600;
+    state.sleepOverrideUntil = saved + 1800;
+    state.sleepForceUntil = saved + 3600;
+    ug_state_startup(&state, back);
+    CHECK(state.lastWall == back);
+    CHECK(state.overrideUntil == back + 600);
+    CHECK(state.sleepOverrideUntil == back + 1800);
+    CHECK(state.sleepForceUntil == back + 3600);
+    CHECK(state.remaining == 20 * 60 - 100);
+
+    /* Usage phase: stale deadlines clear instead of surviving the rollback. */
+    ug_state_defaults(&state, saved);
+    state.sleepOverrideUntil = saved;
+    state.sleepForceUntil = saved - 100;
+    ug_state_startup(&state, back);
+    CHECK(state.lastWall == back);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+
+    /* Break phase: deadlines rebase and lastWall moves to now, no double
+     * rebase of the same deadlines. */
+    ug_state_defaults(&state, saved);
+    ug_start_break(&state, saved);
+    state.remaining = 1000;
+    state.overrideUntil = saved + 600;
+    state.sleepOverrideUntil = saved + 1800;
+    state.sleepForceUntil = saved + 3600;
+    ug_state_startup(&state, back);
+    CHECK(state.lastWall == back);
+    CHECK(state.phase == UGPhaseBreak);
+    CHECK(state.remaining == 1000);
+    CHECK(state.overrideUntil == back + 600);
+    CHECK(state.sleepOverrideUntil == back + 1800);
+    CHECK(state.sleepForceUntil == back + 3600);
+    CHECK(ug_handle_clock_rollback(&state, back) == 0);
+
+    /* Break phase: stale deadlines clear. */
+    ug_state_defaults(&state, saved);
+    ug_start_break(&state, saved);
+    state.sleepOverrideUntil = saved;
+    state.sleepForceUntil = saved - 100;
+    ug_state_startup(&state, back);
+    CHECK(state.lastWall == back);
+    CHECK(state.sleepOverrideUntil == 0);
+    CHECK(state.sleepForceUntil == 0);
+
+    /* Forward and equal clocks leave startup unchanged. */
+    ug_state_defaults(&state, now);
+    state.sleepOverrideUntil = now + 1800;
+    ug_state_startup(&state, now + 100);
+    CHECK(state.lastWall == now + 100);
+    CHECK(state.sleepOverrideUntil == now + 1800);
+}
+
+static void test_persisted_startup_clock_rollback(void)
+{
+    UGState state;
+    UGState restored;
+    char buffer[UG_STATE_BUFFER_SIZE];
+    long long saved = local_epoch(2030, 6, 1, 12, 0);
+    long long back = local_epoch(2026, 6, 1, 12, 0);
+
+    /* Usage phase: serialize under the 2030 clock, restore and start in 2026. */
+    ug_state_defaults(&state, saved);
+    state.remaining = 1100;
+    state.overrideUntil = saved + 900;
+    state.sleepEnabled = 1;
+    state.sleepOverrideUntil = saved + 1800;
+    state.sleepForceUntil = saved + 3600;
+    CHECK(ug_serialize(&state, buffer, sizeof buffer) > 0);
+    ug_state_defaults(&restored, back);
+    CHECK(ug_deserialize(&restored, buffer, back) == 1);
+    CHECK(restored.lastWall == saved);
+    ug_state_startup(&restored, back);
+    CHECK(restored.lastWall == back);
+    CHECK(restored.phase == UGPhaseUsage);
+    CHECK(restored.remaining == 1100);
+    CHECK(restored.overrideUntil == back + 900);
+    CHECK(restored.sleepOverrideUntil == back + 1800);
+    CHECK(restored.sleepForceUntil == back + 3600);
+
+    /* Break phase round-trip does the same. */
+    ug_state_defaults(&state, saved);
+    ug_start_break(&state, saved);
+    state.remaining = 1000;
+    state.sleepEnabled = 1;
+    state.sleepOverrideUntil = saved + 1800;
+    state.sleepForceUntil = saved + 3600;
+    CHECK(ug_serialize(&state, buffer, sizeof buffer) > 0);
+    ug_state_defaults(&restored, back);
+    CHECK(ug_deserialize(&restored, buffer, back) == 1);
+    CHECK(restored.lastWall == saved);
+    ug_state_startup(&restored, back);
+    CHECK(restored.lastWall == back);
+    CHECK(restored.phase == UGPhaseBreak);
+    CHECK(restored.remaining == 1000);
+    CHECK(restored.sleepOverrideUntil == back + 1800);
+    CHECK(restored.sleepForceUntil == back + 3600);
+}
+
 int main(void)
 {
+    set_timezone("UTC");
     test_full_cycle_wrap();
     test_usage_gating();
     test_override_pause_resume();
@@ -1090,6 +2040,25 @@ int main(void)
     test_idle_recovery_reactivation();
     test_idle_recovery_serialization();
     test_recover_factor_parse_format();
+    test_hhmm_format_parse();
+    test_sleep_defaults_and_setters();
+    test_sleep_window();
+    test_sleep_active_gating();
+    test_sleep_dismiss();
+    test_sleep_force();
+    test_sleep_hold();
+    test_sleep_serialization();
+    test_sleep_prune();
+    test_sleep_tick_prunes_expired_deadlines();
+    test_sleep_deserialize_bounds();
+    test_sleep_overlaps_gap();
+    test_sleep_deserialize_deadline_resurrection();
+    test_sleep_deadlines_clock_step_back();
+    test_handle_clock_rollback_noop();
+    test_handle_clock_rollback_rebases();
+    test_startup_clock_rollback_2026();
+    test_persisted_startup_clock_rollback();
+    test_sleep_next_end_epoch_dst();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

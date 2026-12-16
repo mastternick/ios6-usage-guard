@@ -7,6 +7,13 @@ repeating **use / break** cycle:
 * then a mandatory 30-minute break with a full-screen lock overlay,
 * repeat indefinitely.
 
+An optional, opt-in nightly **sleep schedule** (`Somn`) adds a bedtime (default
+21:00) and a wake time (default 07:00): during that window the phone shows a
+full-screen sleeping-cat night overlay instead of the break screen, the parent
+can dismiss it for the current night with the PIN, the use/break cycle is frozen
+while sleep is active, active calls still suppress the overlay, and both
+configuration hosts can preview the sleep screen.
+
 Both durations are configurable from a PIN-protected parent panel, from the
 **Usage Guard** pane in Settings, and from the **Usage Guard** app on the home
 screen (the same rows, in a second host). The tweak runs inside SpringBoard, so
@@ -26,6 +33,16 @@ guard. A break ends when it runs out, or when the parent uses the seven-tap
 entry on the title (see [Parent access](#parent-access)) to reset the cycle, to
 start a pause, or to switch the guard off.
 
+During the nightly sleep window the whole screen shows a dark night gradient
+with a vector sleeping cat (drawn with CoreGraphics/`UIBezierPath`, no bundled
+image), the title **Noapte bună!** and the subtitle
+**Pisica doarme până la HH:MM.** (the configured wake time). There is no
+countdown ring and no call or dial control. The seven-tap gesture on the title
+opens the same PIN-gated parent panel; while sleep is active the use/break cycle
+is frozen, so no usage allowance is consumed or recovered. Sleep ends at the
+wake time or when the parent dismisses the current night, and the cycle resumes
+from where it was frozen.
+
 Usage time only counts while the screen is on, the device is unlocked, the tweak
 is enabled and there is no parent pause; idle time in the usage phase refills
 the allowance at the configured recovery factor (see
@@ -35,7 +52,8 @@ SpringBoard restarts.
 
 ## Parent access
 
-* During a break, **tap the title seven times within three seconds**.
+* During a break or the sleep screen, **tap the title seven times within three
+  seconds**.
 * Enter the PIN (4–8 digits) on the keypad.
 * The panel lets the parent:
   * change the usage duration (1–240 minutes),
@@ -47,6 +65,8 @@ SpringBoard restarts.
     resumed exactly where it paused),
   * start a break immediately,
   * end the current break and start a fresh usage interval (`Resetează ciclul`),
+  * stop sleep for the current night (`Oprește somnul`, shown while sleep is
+    active); the next night's window is still enforced,
   * change the PIN.
 
 There is **no factory, universal or recovery PIN**. On first run (no PIN
@@ -72,9 +92,14 @@ overlay never appears — and the wizard reopens the next time the pane is shown
 atomically. It contains the cycle state as a versioned `key=value` string
 (enabled flag, phase, remaining seconds, last-tick wall clock, override
 deadline, configured durations, the idle recovery factor and its carried
-idle-time remainder) plus the PIN fields. The file is written on real
-transitions (phase change, lock/screen change, parent action) and otherwise at
-most once a minute, so it is not rewritten on every tick.
+idle-time remainder) plus the PIN fields. `State` also serializes
+`SleepEnabled`, `SleepStart`, `SleepEnd`, `SleepOverrideUntil` and
+`SleepForceUntil`; a `State` string written by an earlier release without
+those keys loads with backward-compatible defaults (sleep disabled, bedtime
+21:00, wake 07:00, no deadlines). The file is written on real
+transitions (phase change, lock/screen change, parent action, entering or
+leaving sleep) and otherwise at most once a minute, so it is not rewritten on
+every tick.
 
 On startup:
 
@@ -122,13 +147,14 @@ subclass that describes its rows as `PSSpecifier` objects — instead of a dead
 link cell. Preferences.app itself renders, scrolls, reloads and localises that
 table; the pane only answers which rows exist and what each row currently
 says, so the private table machinery stays on Apple's side of the line.
-The pane has five sections, top to bottom:
+The pane has six sections, top to bottom:
 
 | section | rows |
 | --- | --- |
-| **Status** | `Usage Guard activ` switch; `Stare` (current phase); `Utilizare rămasă`; `Pauză rămasă`; `Runtime: activ (pid N)`, `Runtime: inactiv (pornit)` or `Runtime: nu este detectat` |
+| **Status** | `Usage Guard activ` switch; `Stare` (current phase); `Utilizare rămasă`; `Pauză rămasă`; `Runtime: activ (pid N)`, `Runtime: inactiv (pornit)` or `Runtime: nu este detectat`; `Somn` (`Oprit` / `Nu este activ` / `Doarme până la HH:MM`) |
 | **Time Limits** | `Utilizare (minute)` and `Pauză (minute)`, 1–240 each, edited through a prompt; `Recuperare` (`×2,0` at the default), `×1,0`–`×5,0` in `0,5` steps, edited through a prompt |
-| **Actions** | `Începe pauza acum`, `Resetează ciclul`, `Pauză 15 min`, `Pauză 30 min`, `Pauză 60 min`, `Reia restricțiile`, `Testează ecranul de blocare` |
+| **Somn** | `Somn activ` switch; `Ora de culcare` (default 21:00) and `Ora de trezire` (default 07:00), each edited through a prompt as a strict 24-hour `HH:MM` time |
+| **Actions** | `Începe pauza acum`, `Resetează ciclul`, `Pauză 15 min`, `Pauză 30 min`, `Pauză 60 min`, `Reia restricțiile`, `Testează ecranul de blocare`, `Testează ecranul de somn` |
 | **Security** | `Schimbă codul PIN` (`Setează un cod PIN` when none is stored) and the `Cere PIN pentru modificări` switch |
 | **Information** | tweak version, runtime, `Verdict runtime`, `Diagnostic` (dylib/filter presence), bundle version, preferences path, status-file age, `Jurnal` (trace path and size), `Șterge jurnalul`, `Rulează diagnostic`, `Repornește SpringBoard` |
 
@@ -153,9 +179,17 @@ persisted cycle state: `Remaining` from the preferences file, or `0` while the
 tweak is disabled. When it applies, it counts down with the
 overlay instead of showing a value up to a minute stale. `Cere PIN pentru
 modificări` defaults to on, which makes every row that changes the cycle or the
-PIN ask for the PIN first; the test-overlay row never asks, because it changes
+PIN ask for the PIN first; the test-overlay rows never ask, because they change
 nothing. `Reia restricțiile` is the way out of a parent pause: it clears the
 pause immediately instead of waiting for it to expire.
+
+`Somn activ` opts into the nightly schedule. `Ora de culcare` (default 21:00)
+and `Ora de trezire` (default 07:00) are strict 24-hour `HH:MM` times; a window
+that crosses midnight (for example 21:00–07:00) keeps sleep active from bedtime
+to the next day's wake time, and equal start/end times disable the window. The
+`Stare` row's `Somn` value shows `Oprit` when the schedule is off,
+`Nu este activ` outside the window, and `Doarme până la HH:MM` while sleep is
+active. `Testează ecranul de somn` previews the sleep screen for 5 seconds.
 
 ## Configuration app
 
@@ -196,7 +230,9 @@ wrapped in a navigation controller. The two hosts do not share Preferences'
 controller machinery at all: they share `UGSettingsIPC` (the preferences file
 and the Darwin announcements) and each builds its own rows over it. The rows
 are the same on both hosts, including `Recuperare` with its `×1,0`–`×5,0`
-range in `0,5` steps, so the factor can be changed from either UI.
+range in `0,5` steps, the `Somn` section (`Somn activ`, `Ora de culcare`,
+`Ora de trezire`) and `Testează ecranul de somn`, so the factor and the sleep
+schedule can be changed from either UI.
 SpringBoard's tweak still does all the accounting, the overlay and the PIN
 work.
 
@@ -204,7 +240,8 @@ The app keeps no state of its own. It reads and writes the **same preferences
 file** (`/var/mobile/Library/Preferences/org.usageguard.timelock.plist`) and
 posts the **same Darwin notifications** as the pane
 (`org.usageguard.timer.settingschanged` after a save,
-`org.usageguard.timer.testoverlay` for the preview), so a change made in the app
+`org.usageguard.timer.testoverlay` for the break preview,
+`org.usageguard.timer.testsleep` for the sleep preview), so a change made in the app
 is picked up by SpringBoard exactly like one made in Settings. It also reloads
 the file once a second, so changes made from the break overlay's parent panel
 show up the same way. Backgrounding or closing the app changes nothing: the
@@ -249,8 +286,9 @@ Setup runs from Settings → Usage Guard (or from the **Usage Guard** app on the
 home screen, which runs the same wizard over its own pane — see
 [Configuration app](#configuration-app)): the wizard opens the first time the
 pane is shown. The overlay's seven-tap parent panel is *not* a setup path — the
-overlay only appears once a break is running or through `Testează ecranul de
-blocare`, and neither can happen before setup. The wizard asks for the PIN
+overlay only appears once a break is running, during an enabled sleep window,
+or through `Testează ecranul de blocare` / `Testează ecranul de somn`, and none
+of these can happen before setup. The wizard asks for the PIN
 twice, then the usage and break durations, shows the emergency recovery
 procedure (create the kill-switch file over SSH, delete it and respring), and
 finishes by storing the PIN, both durations, `SetupComplete = YES` and
@@ -261,13 +299,14 @@ itself has written is `SetupComplete = 0`.
 ## Settings ↔ runtime communication
 
 The pane and SpringBoard share the preferences file and one status file, and
-signal each other over three Darwin notification names (declared in
+signal each other over four Darwin notification names (declared in
 `src/UGNotify.h`):
 
 | name | direction | meaning |
 | --- | --- | --- |
 | `org.usageguard.timer.settingschanged` | Settings → SpringBoard | the preferences plist changed on disk; the runtime reloads state, `SetupComplete` and `RequirePIN` and repaints |
 | `org.usageguard.timer.testoverlay` | Settings → SpringBoard | preview the break overlay for 5 seconds |
+| `org.usageguard.timer.testsleep` | Settings → SpringBoard | preview the sleep screen for 5 seconds |
 | `org.usageguard.timer.statuschanged` | SpringBoard → Settings | the status file was rewritten |
 
 **Preferences file** — unchanged path,
@@ -285,11 +324,16 @@ are numbers except `Version`:
 ```
 RuntimePID  RuntimeStartedAt  LastTick  Enabled  SetupComplete  Phase
 Remaining  UsageMinutes  BreakMinutes  OverrideRemaining  Inert
+SleepEnabled  SleepActive  SleepStart  SleepEnd  SleepUntil
 KillSwitch  DebugLogging  Version (string)
 ```
 
 `Enabled` is the effective value (`SetupComplete` **and** the stored enabled
-flag), not the raw switch. `LastTick` is a wall-clock heartbeat: a status file
+flag), not the raw switch. `SleepEnabled` and `SleepActive` report whether the
+sleep schedule is enabled and currently active, `SleepStart`/`SleepEnd` are the
+configured minutes of day (0–1439), and `SleepUntil` is the epoch when the
+current sleep window or forced sleep ends (`0` when none). `LastTick` is a
+wall-clock heartbeat: a status file
 whose `LastTick` is more than 5 seconds old, or a missing file, is the pane's
 "Runtime: nu este detectat" signal (see [Runtime diagnostics](#runtime-diagnostics)) — SpringBoard either never injected the tweak
 or has been restarted since. That freshness window is the only liveness
@@ -310,14 +354,16 @@ The status file is the first thing to read when something looks wrong: copy
 `/var/mobile/Library/Preferences/org.usageguard.timer.status.plist` off the
 device and open it with `plutil` or Xcode on the desktop. `RuntimePID` and
 `LastTick` answer "is the tweak running in this SpringBoard?", `Inert` and
-`KillSwitch` answer "is it deliberately doing nothing?", and `Phase`/`Remaining`
-answer "what does it think the cycle is doing?". A stale `LastTick` after a
+`KillSwitch` answer "is it deliberately doing nothing?", `Phase`/`Remaining`
+answer "what does it think the cycle is doing?", and
+`SleepEnabled`/`SleepActive`/`SleepUntil` answer whether the nightly sleep
+schedule is configured, active and when it ends. A stale `LastTick` after a
 respring is expected until the new runtime writes its first snapshot.
 
 ### Local trace (Settings pane)
 
 The pane cannot be observed without SSH: Preferences.app is a separate process
-and its crash reports are not reachable from a desktop sync tool. The 1.0.11
+and its crash reports are not reachable from a desktop sync tool. The 1.0.12
 bundle therefore keeps its own trace at
 
 ```
@@ -475,6 +521,12 @@ status file the button has nothing to talk to. The preview draws the same title,
 subtitle and countdown and adds its own `Închide` button where the real break
 screen has no control at all; that button only ends the preview.
 
+`Testează ecranul de somn` posts `org.usageguard.timer.testsleep` and shows the
+same 5-second preview of the sleep scene — night gradient, sleeping cat, preview
+copy and its own `Închide` button. It writes no state and does not dismiss a
+real sleep window; if a real sleep or break overlay is active it wins over the
+preview.
+
 ## Calls and recovery
 
 Usage Guard contains **no call control anywhere**. The break overlay has no
@@ -528,12 +580,12 @@ prefs/UGSettingsIPC.{h,m}            plist access and Darwin announcements
 app/                    the /Applications configuration app
 app/Resources/Info.plist      the app's Info.plist (staged into the bundle)
 app/main.m, app/UGAppDelegate.{h,m}  window + navigation controller hosting the pane
-src/UGGuardCore.{h,c}   pure C cycle engine, serialization, MM:SS formatting
+src/UGGuardCore.{h,c}   pure C cycle engine, sleep schedule, serialization, MM:SS/HH:MM formatting
 src/UGPrefs.{h,m}       plist persistence + PBKDF2 PIN vault and rate limit
-src/UGNotify.h          the three Darwin notification names
+src/UGNotify.h          the four Darwin notification names
 src/UGVersion.h         release string plus the preferences, status and kill-switch paths
                         (the only definition of all four; CI rejects copies)
-src/UGOverlayWindow.{h,m}  high-level window and break overlay UI
+src/UGOverlayWindow.{h,m}  high-level window, break and sleep overlay UI
 src/UGParentPanel.{h,m}    PIN gate, first-run wizard, settings panel
 src/UGRuntime.{h,m}     clock, Darwin notifications, guarded swizzles, glue
 scripts/validate_deb.py static .deb validator used by CI
@@ -557,7 +609,7 @@ uploads:
 
 | artifact | contents |
 | --- | --- |
-| `usage-guard-deb` | `org.usageguard.timer_1.0.11_iphoneos-arm.deb` — install this |
+| `usage-guard-deb` | `org.usageguard.timer_1.0.12_iphoneos-arm.deb` — install this |
 | `usage-guard-probe-deb` | minimal SpringBoard smoke-test package |
 | `build-logs` | full `make` output for both builds (also uploaded when a build fails) |
 
@@ -572,7 +624,7 @@ Validation is enforced, not advisory: before building, the pipeline fails unless
 `control`, the preference bundle's `Info.plist` (`prefs/Resources/Info.plist`,
 the file Theos stages into the bundle), the app's `Info.plist`
 (`app/Resources/Info.plist`) and `src/UGVersion.h` all carry the same version,
-and unless the pane takes that version from the header — a hard-coded `1.0.11`
+and unless the pane takes that version from the header — a hard-coded `1.0.12`
 literal in `prefs/UGPreferencesListController.m`,
 `prefs/UGPreferencesController.m` or `prefs/UGSettingsIPC.m` fails the build.
 The same step also fails if
@@ -609,6 +661,10 @@ The validator then fails the package unless
 * `Architecture: iphoneos-arm` and `Depends:` list `mobilesubstrate`,
   `preferenceloader` and `uikittools`.
 
+The sleep screen adds no payload files: the night scene and sleeping cat are
+drawn vectorially inside the overlay controller, so the package still ships the
+same seven payload files.
+
 The probe package keeps its own two-file payload (dylib plus filter plist)
 whose only dependency is `mobilesubstrate`; the validator checks each layout
 separately, and it rejects `Library/PreferenceLoader`,
@@ -624,7 +680,7 @@ make package FINALPACKAGE=1
 ```
 
 The package is written to `packages/` as
-`org.usageguard.timer_1.0.11_iphoneos-arm.deb`. The tweak targets
+`org.usageguard.timer_1.0.12_iphoneos-arm.deb`. The tweak targets
 `iphone:clang:6.1:6.0`, `ARCHS = armv7` (iPhone 4S / iPad 2 class hardware).
 
 ### Host tests (no Theos, no device)
@@ -641,11 +697,13 @@ expiry resetting the allowance, parent pauses without drift, pause expiry that
 still ends an expired break on time, backward clock jumps that cannot extend a
 pause, the capped credit on a long awake gap, idle recovery at the configured
 factor (fractional carry, the allowance cap, and no credit in the break phase,
-while disabled or during a pause), the one-time credit of a sleep gap on
+while disabled or during a pause), the one-time credit of a device-sleep gap on
 reactivation, recovery-factor parsing and formatting, serialization of the
-recovery keys, reset and start-break,
-serialization round-trip (including override clamping), duration validation and
-`MM:SS` formatting.
+recovery keys, sleep schedule parsing/formatting (`HH:MM`), midnight-wrapping
+and same-day sleep windows, sleep dismissal and force deadlines, the frozen
+cycle during sleep, sleep-key serialization with backward-compatible defaults,
+reset and start-break, serialization round-trip (including override clamping),
+duration validation and `MM:SS` formatting.
 
 ## Install
 
@@ -653,9 +711,9 @@ Copy the built `.deb` to the device and install it with dpkg, then respring or
 restart SpringBoard:
 
 ```sh
-scp packages/org.usageguard.timer_1.0.11_iphoneos-arm.deb root@DEVICE_IP:/var/root/
+scp packages/org.usageguard.timer_1.0.12_iphoneos-arm.deb root@DEVICE_IP:/var/root/
 ssh root@DEVICE_IP \
-  'dpkg -i /var/root/org.usageguard.timer_1.0.11_iphoneos-arm.deb && killall -9 SpringBoard'
+  'dpkg -i /var/root/org.usageguard.timer_1.0.12_iphoneos-arm.deb && killall -9 SpringBoard'
 ```
 
 A `.deb` import feature in desktop jailbreak utilities (for example 3uTools'

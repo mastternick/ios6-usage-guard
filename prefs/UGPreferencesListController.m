@@ -1,5 +1,7 @@
 #import "UGPreferencesListController.h"
 
+#import <time.h>
+
 #import "UGGuardCore.h"
 #import "UGPrefs.h"
 #import "UGSettingsIPC.h"
@@ -16,7 +18,8 @@ enum {
     kUGStatusRowPhase = 1,
     kUGStatusRowUsageLeft = 2,
     kUGStatusRowBreakLeft = 3,
-    kUGStatusRowRuntime = 4
+    kUGStatusRowRuntime = 4,
+    kUGStatusRowSleep = 5
 };
 
 enum {
@@ -28,6 +31,8 @@ enum {
     kUGAlertTagNotice = 106,
     kUGAlertTagRespring = 107,
     kUGAlertTagEditRecover = 108,
+    kUGAlertTagEditSleepStart = 109,
+    kUGAlertTagEditSleepEnd = 110,
     kUGAlertTagWizardWelcome = 111,
     kUGAlertTagWizardPIN = 112,
     kUGAlertTagWizardConfirmPIN = 113,
@@ -94,6 +99,13 @@ static NSString *UGFormatRecoverFactor(int tenths)
     return [NSString stringWithFormat:@"×%s", buffer];
 }
 
+static NSString *UGFormatHHMM(int minuteOfDay)
+{
+    char buffer[16];
+    ug_format_hhmm(minuteOfDay, buffer, sizeof buffer);
+    return [NSString stringWithUTF8String:buffer];
+}
+
 @implementation UGPreferencesListController {
     UGSettingsIPC *_ipc;
     UGState _state;
@@ -111,6 +123,8 @@ static NSString *UGFormatRecoverFactor(int tenths)
     PSSpecifier *_editUsageSpecifier;
     PSSpecifier *_editBreakSpecifier;
     PSSpecifier *_editRecoverSpecifier;
+    PSSpecifier *_editSleepStartSpecifier;
+    PSSpecifier *_editSleepEndSpecifier;
     PSSpecifier *_pinButtonSpecifier;
     PSSpecifier *_requirePINSpecifier;
 
@@ -371,9 +385,11 @@ static NSString *UGFormatRecoverFactor(int tenths)
     NSNumber *killSwitch = [_status objectForKey:@"KillSwitch"];
     NSNumber *inert = [_status objectForKey:@"Inert"];
     NSNumber *debug = [_status objectForKey:@"DebugLogging"];
+    NSNumber *sleepActive = [_status objectForKey:@"SleepActive"];
+    NSNumber *sleepUntil = [_status objectForKey:@"SleepUntil"];
 
     return [NSString stringWithFormat:
-            @"%d|%d|%lld|%lld|%d|%d|%ld|%ld|%d|%d|%d|%ld|%ld|%ld|%ld|%d|%lld|%@",
+            @"%d|%d|%lld|%lld|%d|%d|%ld|%ld|%d|%d|%d|%ld|%ld|%ld|%ld|%d|%lld|%@|%d|%d|%d|%d|%lld",
             _state.enabled, _state.phase, _state.remaining, _state.overrideUntil,
             _state.usageMinutes, _state.breakMinutes,
             (long)(pid ? [pid longLongValue] : -1),
@@ -384,7 +400,10 @@ static NSString *UGFormatRecoverFactor(int tenths)
             (long)[[self ugIPC] hasPIN], (long)[[self ugIPC] requirePIN],
             (long)[[self ugIPC] setupComplete], (long)[[self ugIPC] lockoutRemaining],
             [[self ugIPC] runtimeIsLive] ? 1 : 0, [self ugStatusAgeSeconds],
-            [[self ugIPC] runtimeVerdict]];
+            [[self ugIPC] runtimeVerdict],
+            _state.sleepEnabled, _state.sleepStartMinute, _state.sleepEndMinute,
+            (sleepActive ? [sleepActive boolValue] : -1),
+            (long long)(sleepUntil ? [sleepUntil longLongValue] : -1)];
 }
 
 - (void)ugReloadAndDisplay
@@ -439,6 +458,12 @@ static NSString *UGFormatRecoverFactor(int tenths)
     [_editRecoverSpecifier setName:
         [NSString stringWithFormat:@"Recuperare: %@",
                                     UGFormatRecoverFactor(_state.recoverTenths)]];
+    [_editSleepStartSpecifier setName:
+        [NSString stringWithFormat:@"Ora de culcare: %@",
+                                    UGFormatHHMM(_state.sleepStartMinute)]];
+    [_editSleepEndSpecifier setName:
+        [NSString stringWithFormat:@"Ora de trezire: %@",
+                                    UGFormatHHMM(_state.sleepEndMinute)]];
     [_pinButtonSpecifier setName:
         ([[self ugIPC] hasPIN] ? @"Schimbă codul PIN" : @"Setează un cod PIN")];
     [_requirePINSpecifier setProperty:[NSNumber numberWithBool:[[self ugIPC] hasPIN]]
@@ -538,6 +563,9 @@ static NSString *UGFormatRecoverFactor(int tenths)
         [self ugIdentify:[self ugTextSpecifierNamed:[self runtimeDescription]]
                       as:@"status.runtime"];
     [rows addObject:_runtimeTextSpecifier];
+    [rows addObject:[self ugIdentify:[self ugValueSpecifierNamed:@"Somn"
+                                                             get:@selector(sleepDescriptionForSpecifier:)]
+                                  as:@"status.sleep"]];
 
     /* Limite de timp */
     [rows addObject:[self ugIdentify:[self ugGroupSpecifierNamed:@"Limite de timp"]
@@ -564,6 +592,28 @@ static NSString *UGFormatRecoverFactor(int tenths)
                       as:@"limits.recover"];
     [rows addObject:_editRecoverSpecifier];
 
+    /* Somn */
+    [rows addObject:[self ugIdentify:[self ugGroupSpecifierNamed:@"Somn"]
+                                  as:@"sleep.group"]];
+    [rows addObject:[self ugIdentify:[self ugSwitchSpecifierNamed:@"Somn activ"
+                                                               set:@selector(setSleepEnabled:specifier:)
+                                                               get:@selector(sleepEnabledForSpecifier:)]
+                                  as:@"sleep.enabled"]];
+    _editSleepStartSpecifier =
+        [self ugIdentify:[self ugButtonSpecifierNamed:
+                            [NSString stringWithFormat:@"Ora de culcare: %@",
+                                                        UGFormatHHMM(_state.sleepStartMinute)]
+                                                action:@selector(ugEditSleepStart)]
+                      as:@"sleep.start"];
+    [rows addObject:_editSleepStartSpecifier];
+    _editSleepEndSpecifier =
+        [self ugIdentify:[self ugButtonSpecifierNamed:
+                            [NSString stringWithFormat:@"Ora de trezire: %@",
+                                                        UGFormatHHMM(_state.sleepEndMinute)]
+                                                action:@selector(ugEditSleepEnd)]
+                      as:@"sleep.end"];
+    [rows addObject:_editSleepEndSpecifier];
+
     /* Acțiuni */
     [rows addObject:[self ugIdentify:[self ugGroupSpecifierNamed:@"Acțiuni"]
                                   as:@"actions.group"]];
@@ -588,6 +638,9 @@ static NSString *UGFormatRecoverFactor(int tenths)
     [rows addObject:[self ugIdentify:[self ugButtonSpecifierNamed:@"Testează ecranul de blocare"
                                                            action:@selector(ugTestOverlay)]
                                   as:@"actions.testOverlay"]];
+    [rows addObject:[self ugIdentify:[self ugButtonSpecifierNamed:@"Testează ecranul de somn"
+                                                           action:@selector(ugTestSleepOverlay)]
+                                  as:@"actions.testSleep"]];
 
     /* Securitate */
     [rows addObject:[self ugIdentify:[self ugGroupSpecifierNamed:@"Securitate"]
@@ -670,6 +723,34 @@ static NSString *UGFormatRecoverFactor(int tenths)
     if ([self runtimeReportsInert]) return @"Disponibil";
 
     return @"Activ";
+}
+
+- (NSString *)sleepDescription
+{
+    if (!_state.sleepEnabled) return @"Oprit";
+    if ([self runtimeReportsInert]) return @"Nu este activ";
+
+    if (![[self ugIPC] runtimeIsLive] || ![[self ugIPC] setupComplete]) {
+        return @"Nu este activ";
+    }
+
+    NSNumber *active = [_status objectForKey:@"SleepActive"];
+    if (![active isKindOfClass:[NSNumber class]] || ![active boolValue]) {
+        return @"Nu este activ";
+    }
+
+    NSNumber *until = [_status objectForKey:@"SleepUntil"];
+    if (![until isKindOfClass:[NSNumber class]]) return @"Nu este activ";
+
+    long long untilEpoch = [until longLongValue];
+    if (untilEpoch <= 0) return @"Nu este activ";
+
+    time_t timestamp = (time_t)untilEpoch;
+    struct tm local;
+    if (localtime_r(&timestamp, &local) == NULL) return @"Nu este activ";
+
+    int minuteOfDay = local.tm_hour * 60 + local.tm_min;
+    return [NSString stringWithFormat:@"Doarme până la %@", UGFormatHHMM(minuteOfDay)];
 }
 
 - (BOOL)runtimeReportsInert
@@ -821,6 +902,18 @@ static NSString *UGFormatRecoverFactor(int tenths)
     return UGFormatSeconds([self breakSecondsLeft]);
 }
 
+- (id)sleepEnabledForSpecifier:(PSSpecifier *)specifier
+{
+    (void)specifier;
+    return [NSNumber numberWithBool:_state.sleepEnabled != 0];
+}
+
+- (id)sleepDescriptionForSpecifier:(PSSpecifier *)specifier
+{
+    (void)specifier;
+    return [self sleepDescription];
+}
+
 - (id)requirePINForSpecifier:(PSSpecifier *)specifier
 {
     (void)specifier;
@@ -914,6 +1007,27 @@ static NSString *UGFormatRecoverFactor(int tenths)
     [self requireAuthorizationThen:^{ [self ugApplyEnabled:desired]; }];
 }
 
+- (void)ugApplySleepEnabled:(BOOL)enabled
+{
+    UGTrace(@"list setSleepEnabled: %d", (int)enabled);
+
+    [self ugApplyChange:^(UGState *state) {
+        ug_set_sleep_enabled(state, enabled ? 1 : 0);
+    }];
+}
+
+- (void)setSleepEnabled:(id)value specifier:(PSSpecifier *)specifier
+{
+    (void)specifier;
+
+    BOOL desired = [value respondsToSelector:@selector(boolValue)]
+                   ? [value boolValue] : YES;
+    UGTrace(@"list setSleepEnabled selectors: %d", (int)desired);
+
+    if ([self authorizationRequired]) [self ugScheduleReload];
+    [self requireAuthorizationThen:^{ [self ugApplySleepEnabled:desired]; }];
+}
+
 - (void)ugApplyRequirePIN:(BOOL)required
 {
     UGTrace(@"list setRequirePIN: %d", (int)required);
@@ -996,6 +1110,13 @@ static NSString *UGFormatRecoverFactor(int tenths)
     /* Visual check only: no state, so no PIN and no persistence. */
     UGTrace(@"list action: test overlay");
     [[self ugIPC] postTestOverlay];
+}
+
+- (void)ugTestSleepOverlay
+{
+    /* Visual check only: no state, so no PIN and no persistence. */
+    UGTrace(@"list action: test sleep overlay");
+    [[self ugIPC] postTestSleepOverlay];
 }
 
 - (void)ugDeleteTraceLog
@@ -1238,6 +1359,61 @@ static NSString *UGFormatRecoverFactor(int tenths)
 
     [self ugApplyChange:^(UGState *state) {
         ug_set_recover_tenths(state, tenths);
+    }];
+}
+
+#pragma mark - Sleep schedule
+
+- (void)ugEditSleepStart
+{
+    UGTrace(@"list action: edit sleep start");
+    [self requireAuthorizationThen:^{ [self presentSleepEditorStart:YES]; }];
+}
+
+- (void)ugEditSleepEnd
+{
+    UGTrace(@"list action: edit sleep end");
+    [self requireAuthorizationThen:^{ [self presentSleepEditorStart:NO]; }];
+}
+
+- (void)presentSleepEditorStart:(BOOL)start
+{
+    UGTrace(@"list presentSleepEditor: start=%d", (int)start);
+
+    UIAlertView *alert = [[UIAlertView alloc]
+                          initWithTitle:(start ? @"Ora de culcare" : @"Ora de trezire")
+                                message:@"Introdu ora în format 24h: HH:MM (de exemplu 21:00)."
+                               delegate:self
+                      cancelButtonTitle:@"Anulează"
+                      otherButtonTitles:@"Salvează", nil];
+    alert.alertViewStyle = UIAlertViewStylePlainTextInput;
+    alert.tag = start ? kUGAlertTagEditSleepStart : kUGAlertTagEditSleepEnd;
+
+    UITextField *field = [alert textFieldAtIndex:0];
+    field.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    field.text = UGFormatHHMM(start ? _state.sleepStartMinute : _state.sleepEndMinute);
+
+    [self presentAlert:alert];
+}
+
+- (void)handleSleepAlert:(UIAlertView *)alertView start:(BOOL)start
+{
+    UGTrace(@"list handleSleepAlert: start=%d", (int)start);
+
+    if ([self authorizationRequired]) return;
+
+    int minute = 0;
+    NSString *text = [[alertView textFieldAtIndex:0] text];
+    if (text == nil || !ug_parse_hhmm([text UTF8String], &minute)) {
+        [self showNotice:@"Introdu ora în format 24h: HH:MM."
+                   title:@"Valoare invalidă"
+                  resume:^{ [self presentSleepEditorStart:start]; }];
+        return;
+    }
+
+    [self ugApplyChange:^(UGState *state) {
+        if (start) ug_set_sleep_start_minute(state, minute);
+        else ug_set_sleep_end_minute(state, minute);
     }];
 }
 
@@ -1671,6 +1847,14 @@ static NSString *UGFormatRecoverFactor(int tenths)
 
         case kUGAlertTagEditRecover:
             if (!cancelled) [self handleRecoverAlert:alertView];
+            break;
+
+        case kUGAlertTagEditSleepStart:
+            if (!cancelled) [self handleSleepAlert:alertView start:YES];
+            break;
+
+        case kUGAlertTagEditSleepEnd:
+            if (!cancelled) [self handleSleepAlert:alertView start:NO];
             break;
 
         case kUGAlertTagNewPIN:

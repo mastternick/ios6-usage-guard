@@ -10,7 +10,7 @@
 
 #include <stddef.h>
 
-/* Serialized form fits comfortably in this buffer (worst case < 128 bytes). */
+/* Serialized form fits comfortably in this buffer (worst case < 512 bytes). */
 #define UG_STATE_BUFFER_SIZE 512
 
 /* Largest wall-clock delta ever credited to usage in one tick. Ticks run at
@@ -29,6 +29,10 @@
 #define UG_DEFAULT_BREAK_MINUTES 30
 #define UG_MIN_MINUTES 1
 #define UG_MAX_MINUTES 240
+
+#define UG_MINUTES_PER_DAY 1440
+#define UG_SLEEP_DEFAULT_START_MINUTE 1260
+#define UG_SLEEP_DEFAULT_END_MINUTE 420
 
 typedef enum {
     UGPhaseUsage = 0,
@@ -52,6 +56,11 @@ typedef struct {
     long long overrideUntil;/* wall clock when the parent override expires; 0 = none */
     int recoverTenths;      /* idle seconds per usage second ×10, 10..50 */
     long long idleTenths;   /* leftover idle time waiting for a whole credit second */
+    int sleepEnabled;
+    int sleepStartMinute;
+    int sleepEndMinute;
+    long long sleepOverrideUntil;
+    long long sleepForceUntil;
 } UGState;
 
 /* Fresh state: enabled, usage phase, configured durations, full allowance. */
@@ -60,6 +69,12 @@ void ug_state_defaults(UGState *state, long long now);
 /* Restores a state loaded from disk. An interrupted usage phase gets no credit
  * for the downtime; an interrupted break continues to elapse in real time. */
 void ug_state_startup(UGState *state, long long now);
+
+/* Handles a backwards wall-clock step (now < lastWall): rebases the pause and
+ * sleep deadlines to keep their remaining time from the new clock, clears
+ * deadlines already spent, and re-anchors lastWall to `now`. Returns 1 when a
+ * rollback was handled, 0 when state is NULL or the clock did not go back. */
+int ug_handle_clock_rollback(UGState *state, long long now);
 
 /* Advances the machine. screenOn/unlocked gate usage accrual: when the device
  * is idle (screen off or locked) the elapsed wall time is credited back to the
@@ -121,5 +136,47 @@ int ug_deserialize(UGState *state, const char *text, long long now);
 
 /* MM:SS for any non-negative second count ("00:00" .. "999:59"). */
 size_t ug_format_mmss(long long seconds, char *buffer, size_t capacity);
+
+/* "HH:MM" for a minute of day in 0..1439. Returns 5 on success, 0 when the
+ * buffer is too small (capacity < 6) or the minute is out of range. */
+size_t ug_format_hhmm(int minuteOfDay, char *buffer, size_t capacity);
+
+/* Strictly parses a 24h "HH:MM" (exactly 5 chars, 00:00..23:59) into a
+ * minute of day. Returns 1 on success, 0 otherwise; *minuteOfDay is left
+ * untouched on failure. */
+int ug_parse_hhmm(const char *text, int *minuteOfDay);
+
+/* Pure schedule window check: 0 for an out-of-range minute or when start ==
+ * end; otherwise [start, end) with midnight wrap when start > end. */
+int ug_sleep_window_active(const UGState *state, int minuteOfDay);
+
+/* True when the sleep schedule or a forced sleep is in effect. */
+int ug_sleep_active(const UGState *state, long long now, int minuteOfDay);
+
+/* Epoch of the next local minute-of-day == sleepEndMinute strictly after
+ * `now`, aligned to a whole minute. */
+long long ug_sleep_next_end_epoch(const UGState *state, long long now,
+                                  int minuteOfDay);
+
+/* True when the sleep schedule or a forced sleep covered any part of the
+ * unticked interval (from, to), excluding time suppressed by a dismiss. The
+ * scheduled window is walked in local calendar days so local-time bounds and
+ * DST shifts stay correct even when no tick ran across the gap. */
+int ug_sleep_overlaps_gap(const UGState *state, long long from, long long to);
+
+/* Parent actions. Dismiss is a no-op unless sleep is active; it suppresses
+ * sleep until the current/next wake boundary and clears any forced sleep. */
+void ug_sleep_dismiss(UGState *state, long long now, int minuteOfDay);
+void ug_sleep_force(UGState *state, long long now, int minuteOfDay);
+
+/* Freezes the cycle while sleep is active: moves lastWall to `now` only. */
+void ug_sleep_hold(UGState *state, long long now);
+
+/* Clears expired sleep override/force deadlines (deadline <= now). */
+void ug_sleep_prune(UGState *state, long long now);
+
+void ug_set_sleep_enabled(UGState *state, int enabled);
+void ug_set_sleep_start_minute(UGState *state, int minute);
+void ug_set_sleep_end_minute(UGState *state, int minute);
 
 #endif /* UG_GUARD_CORE_H */
